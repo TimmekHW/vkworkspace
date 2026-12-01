@@ -238,6 +238,7 @@ The bot recovers from a network outage on its own, without a restart and without
 - **Every call has a deadline that covers all its retries:** `timeout + 25` seconds, `poll_time + timeout + 25` for a long-poll. File uploads and downloads have no overall deadline — they take as long as the file needs.
 - **The long-poll has a connection pool of its own.** Sends that hang on the server and fill the main pool do not keep `events/get` waiting for a connection.
 - **A stuck connection pool is replaced.** Behind an HTTP proxy a failed TLS handshake leaves a connection the HTTP client never frees; after enough of them every request waits for a free connection forever. The bot notices and switches to a fresh pool; calls in flight finish on the old one.
+- **Who answers behind a proxy.** `python scripts/check_proxy.py https://<server>/bot/v1/self/get --proxy http://<proxy>:<port>` — standard library only, no token: the proxy's answer to `CONNECT`, the certificate the bot sees through the tunnel (issuer, validity, whether this machine's trust store accepts it) and the headers of the server's answer. If the certificate is issued by the proxy's own CA, the proxy decrypts the traffic and can answer requests itself, for example with `504`.
 
 ### Errors
 
@@ -257,12 +258,14 @@ except VKTeamsAPIError as e:       # the server answered ok=false
 except VKTeamsNetworkError as e:   # no answer: connection, proxy, TLS, timeout
     print(e.message, e.original)   # "ReadTimeout", the httpx2 exception
 except VKTeamsHTTPError as e:      # HTTP 4xx / 5xx from a gateway
-    print(e.status_code)
+    print(e.status_code, e.details)  # 504, "612 ms; Server: angie; …"
 ```
 
 `VKTeamsOutcomeUnknown` is raised by the methods that create something new (`send_text`, `send_text_with_deeplink`, `send_file`, `send_voice`, `create_chat`, `threads_add`) after a read timeout, a dropped connection, HTTP 504, `"Request timed out"` or the deadline of the call. The library does not repeat such a call, so as not to create a duplicate. The exception is also the class it came from — `VKTeamsNetworkError`, `VKTeamsHTTPError` (504) or `VKTeamsAPIError` — so the `except` clauses above work without it; the fields are the same: `method`, `message`, `original`.
 
 The HTTP client is an implementation detail: catch the library's types, not `httpx2.*`. The original `httpx2` exception is kept on `.original`. A proxy's page instead of a Bot API answer (HTTP 200 with HTML) is a `VKTeamsNetworkError` too. Downloads — `download_file`, `InputFile.from_url` — raise `FileDownloadError`.
+
+`VKTeamsHTTPError.details` says who answered: the time of the call, the headers that name the server or proxy (`Server`, `Via`, `X-Squid-Error`, `X-Cache`, `X-Cache-Lookup`, `Proxy-Agent`, `Content-Type`) and the start of the body, with the token masked. The same goes into the exception text and into the retry warning: `HTTP 504 (612 ms; Server: angie; Content-Type: text/html; body: '<html>…')`. It tells whether the server itself or a proxy between the bot and the server returned the error.
 
 ### Request middleware
 

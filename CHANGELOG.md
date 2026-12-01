@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.3.0] - 2026-12-01
+
+An HTTP error in the log now says who returned it — the server or a proxy on the way. Behaviour does not change.
+
+### Added
+
+- **`VKTeamsHTTPError.details` says who answered an HTTP error**: the time of the call, the headers that name the server or a proxy (`Server`, `Via`, `X-Squid-Error`, `X-Cache`, `X-Cache-Lookup`, `Proxy-Agent`, `Content-Type`) and the first 300 characters of the body, with the bot token masked. It is part of the exception text and of the retry warning — `HTTP 504 (612 ms; Server: angie; …) from events/get (attempt 1/4)` — so a log tells a server's error from a proxy's. Until now only the status was logged.
+- **`scripts/check_proxy.py`** — who answers a bot behind an HTTP proxy: the proxy's answer to `CONNECT`, the TLS certificate seen through the tunnel (issuer, validity, whether this machine trusts it) and the headers of the server's answer. Standard library only, no token.
+
 ## [2.2.0] - 2026-11-27
 
 A send that may have arrived is told apart from one that failed, with one `except`. Nothing changes for code that catches the existing errors.
@@ -536,6 +545,7 @@ On stop, handlers that are still running get 10 seconds to finish before they ar
 - Inline keyboard builder utility
 - 10 example bots (echo, keyboard, FSM, middleware, proxy, diagnostic, API tester, etc.)
 
+[2.3.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/TimmekHW/vkworkspace/compare/v1.13.0...v2.0.0

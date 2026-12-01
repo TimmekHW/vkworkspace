@@ -109,8 +109,48 @@ def _not_repeated(endpoint: str, exc: Exception) -> VKTeamsOutcomeUnknown | None
 def _library_error(endpoint: str, exc: httpx2.HTTPError) -> VKTeamsHTTPError | VKTeamsNetworkError:
     """The library error for an HTTP client error."""
     if isinstance(exc, httpx2.HTTPStatusError):
-        return VKTeamsHTTPError(endpoint, exc.response.status_code, exc)
+        details = exc.details if isinstance(exc, _HTTPStatusError) else ""
+        return VKTeamsHTTPError(endpoint, exc.response.status_code, exc, details)
     return VKTeamsNetworkError(endpoint, _describe(exc), exc)
+
+
+class _HTTPStatusError(httpx2.HTTPStatusError):
+    """``HTTPStatusError`` that also says who answered (see :func:`_response_details`)."""
+
+    def __init__(
+        self, message: str, *, request: httpx2.Request, response: httpx2.Response, details: str
+    ) -> None:
+        super().__init__(message, request=request, response=response)
+        self.details = details
+
+
+# Response headers that name the server or proxy that answered.
+_TELLING_HEADERS = (
+    "Server",
+    "Via",
+    "X-Squid-Error",
+    "X-Cache",
+    "X-Cache-Lookup",
+    "Proxy-Agent",
+    "Content-Type",
+)
+_BODY_SAMPLE = 300
+
+
+def _response_details(response: httpx2.Response, seconds: float, secret: str) -> str:
+    """Time of the call, telling headers and the start of the body; *secret* is masked."""
+    parts = [f"{seconds * 1000:.0f} ms"]
+    parts += [
+        f"{name}: {value}" for name in _TELLING_HEADERS if (value := response.headers.get(name))
+    ]
+    try:
+        body = " ".join(response.text.split())
+    except Exception:  # noqa: BLE001 - an undecodable body must not hide the status
+        body = ""
+    if body:
+        parts.append(f"body: {body[:_BODY_SAMPLE]!r}")
+    text = "; ".join(parts)
+    return text.replace(secret, "***") if secret else text
 
 
 class _ClientState:
@@ -679,6 +719,7 @@ class Bot:
             session = await self._get_poll_session()
         else:
             session = await self.get_session()
+        started = time.monotonic()
         try:
             async with self._tracked(session):
                 resp = await self._post(session, endpoint, url, params, files, give_up_at)
@@ -688,7 +729,14 @@ class Bot:
                 raise SSLVerificationError(friendly_ssl_hint(host, mincifry=self.mincifry)) from exc
             raise
 
-        resp.raise_for_status()
+        if resp.is_error:
+            details = _response_details(resp, time.monotonic() - started, self.token)
+            try:
+                resp.raise_for_status()
+            except httpx2.HTTPStatusError as exc:
+                raise _HTTPStatusError(
+                    str(exc), request=exc.request, response=exc.response, details=details
+                ) from None
         try:
             data = resp.json()
         except ValueError:
@@ -779,7 +827,10 @@ class Bot:
     @staticmethod
     def _failure_label(exc: BaseException) -> str:
         if isinstance(exc, httpx2.HTTPStatusError):
-            return f"HTTP {exc.response.status_code}"
+            label = f"HTTP {exc.response.status_code}"
+            if isinstance(exc, _HTTPStatusError) and exc.details:
+                label += f" ({exc.details})"
+            return label
         if isinstance(exc, VKTeamsAPIError):
             return f"«{exc.message}»"
         return _describe(exc)

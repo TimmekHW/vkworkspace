@@ -36,18 +36,29 @@ class VKTeamsHTTPError(VKWorkspaceError):
         method: Bot API method.
         status_code: HTTP status.
         message: ``"HTTP 504"``.
+        details: Who answered, for the log: time of the call, the headers
+            that name the answering server or proxy (``Server``, ``Via``,
+            ``X-Squid-Error``, ``X-Cache``, ``X-Cache-Lookup``, ``Proxy-Agent``,
+            ``Content-Type``) and the start of the body —
+            ``"612 ms; Server: angie; Content-Type: text/html; body: '<html>…'"``.
         original: The ``httpx2.HTTPStatusError`` (also ``__cause__``); its
             ``response`` holds the body and headers.
     """
 
     def __init__(
-        self, method: str, status_code: int, original: BaseException | None = None
+        self,
+        method: str,
+        status_code: int,
+        original: BaseException | None = None,
+        details: str = "",
     ) -> None:
         self.method = method
         self.status_code = status_code
         self.message = f"HTTP {status_code}"
+        self.details = details
         self.original = original
-        super().__init__(f"HTTP error in {method}: {self.message}")
+        text = f"HTTP error in {method}: {self.message}"
+        super().__init__(f"{text} ({details})" if details else text)
 
 
 class VKTeamsOutcomeUnknown(VKWorkspaceError):
@@ -92,7 +103,9 @@ class VKTeamsOutcomeUnknown(VKWorkspaceError):
     def _of(error: VKWorkspaceError) -> VKTeamsOutcomeUnknown:
         """*error* as the same error, marked as one whose outcome is unknown."""
         if isinstance(error, VKTeamsHTTPError):
-            return _HTTPOutcomeUnknown(error.method, error.status_code, error.original)
+            return _HTTPOutcomeUnknown(
+                error.method, error.status_code, error.original, error.details
+            )
         if isinstance(error, VKTeamsAPIError):
             return _APIOutcomeUnknown(error.method, error.message)
         if isinstance(error, VKTeamsNetworkError):

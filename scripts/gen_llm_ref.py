@@ -1190,7 +1190,7 @@ Everything a `Bot` method raises derives from `VKWorkspaceError`. Catch these, n
 from vkworkspace.exceptions import (
     VKTeamsAPIError,       # the server answered ok=false: e.method, e.message
     VKTeamsNetworkError,   # no answer (connection, proxy, TLS, timeout): e.message, e.original
-    VKTeamsHTTPError,      # HTTP 4xx/5xx from a gateway: e.status_code
+    VKTeamsHTTPError,      # HTTP 4xx/5xx from a gateway: e.status_code, e.details (who answered)
     VKTeamsOutcomeUnknown, # a send that may have arrived; also one of the three above
     SSLVerificationError,  # the server certificate is not trusted; the text says what to do
     FileDownloadError,     # download_file / InputFile.from_url failed

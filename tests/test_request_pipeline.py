@@ -21,6 +21,7 @@ from vkworkspace.exceptions import (
     VKTeamsAPIError,
     VKTeamsHTTPError,
     VKTeamsNetworkError,
+    VKTeamsOutcomeUnknown,
     VKWorkspaceError,
 )
 from vkworkspace.formatting import from_markdown
@@ -97,7 +98,7 @@ class TestExceptions:
         assert err.status_code == 403
         assert err.method == "messages/sendText"
         assert err.message == "HTTP 403"
-        assert str(err) == "HTTP error in messages/sendText: HTTP 403"
+        assert str(err).startswith("HTTP error in messages/sendText: HTTP 403")
         assert isinstance(err.original, httpx2.HTTPStatusError)
         assert err.original.response.status_code == 403
         assert not isinstance(err, VKTeamsNetworkError)
@@ -645,4 +646,113 @@ class TestIterChatMembers:
         with pytest.raises(VKTeamsAPIError, match="Permission denied"):
             async for _member in bot.iter_chat_members("chat@x"):
                 pass
+        await bot.close()
+
+
+# ── who answered with an HTTP error ────────────────────────────────────
+
+ANGIE_504 = (
+    "<html>\r\n<head><title>504 Gateway Time-out</title></head>\r\n<body>\r\n"
+    "<center><h1>504 Gateway Time-out</h1></center>\r\n<hr><center>angie</center>\r\n"
+    "</body>\r\n</html>\r\n"
+)
+
+
+def _answer(status: int, body: str = "", **headers: str) -> Any:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        if not body:
+            return httpx2.Response(status, headers=headers)
+        return httpx2.Response(status, text=body, headers=headers)
+
+    return handler
+
+
+class TestHTTPErrorDetails:
+    async def test_server_headers_body_and_time(self):
+        bot = _bot(
+            _answer(504, ANGIE_504, Server="angie", **{"Content-Type": "text/html"}),
+            retry_on_5xx=None,
+        )
+        with pytest.raises(VKTeamsHTTPError) as info:
+            await bot.set_chat_title("c@x", "t")
+        err = info.value
+        assert err.message == "HTTP 504"  # unchanged
+        assert err.details.split("; ")[0].endswith(" ms")
+        assert "Server: angie" in err.details
+        assert "Content-Type: text/html" in err.details
+        assert "body: '<html> <head><title>504 Gateway Time-out</title>" in err.details
+        assert err.details in str(err)
+        await bot.close()
+
+    async def test_proxy_headers(self):
+        proxy = {
+            "Server": "squid/5.7",
+            "Via": "1.1 proxy-server (squid/5.7)",
+            "X-Squid-Error": "ERR_READ_TIMEOUT 0",
+            "X-Cache": "MISS from proxy-server",
+            "X-Cache-Lookup": "NONE from proxy-server:3128",
+            "Proxy-Agent": "squid/5.7",
+        }
+        bot = _bot(
+            _answer(504, "<html>The requested URL could not be retrieved</html>", **proxy),
+            retry_on_5xx=None,
+        )
+        with pytest.raises(VKTeamsHTTPError) as info:
+            await bot.get_chat_info("c@x")
+        for name, value in proxy.items():
+            assert f"{name}: {value}" in info.value.details
+        await bot.close()
+
+    async def test_token_is_masked_and_the_body_is_cut(self):
+        page = f"ERROR for https://api.test/bot/v1/messages/sendText?token={TOKEN} " + "x" * 1000
+        bot = _bot(_answer(502, page), retry_on_5xx=None)
+        with pytest.raises(VKTeamsHTTPError) as info:
+            await bot.get_chat_info("c@x")
+        assert TOKEN not in info.value.details
+        assert "token=***" in info.value.details
+        body = info.value.details.split("body: ", 1)[1]
+        assert len(body) <= 300 + 2  # the sample and its quotes
+        await bot.close()
+
+    async def test_unknown_outcome_keeps_the_details(self):
+        bot = _bot(_answer(504, ANGIE_504, Server="angie"))
+        with pytest.raises(VKTeamsOutcomeUnknown) as info:
+            await bot.send_text("c@x", "hi")
+        assert isinstance(info.value, VKTeamsHTTPError)
+        assert "Server: angie" in info.value.details
+        assert "Server: angie" in str(info.value)
+        await bot.close()
+
+    async def test_retry_warning_says_who_answered(self, caplog, monkeypatch):
+        import asyncio
+
+        real_sleep = asyncio.sleep
+
+        async def no_pause(delay: float, *args: Any) -> None:
+            await real_sleep(0)
+
+        monkeypatch.setattr(asyncio, "sleep", no_pause)
+        calls = 0
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx2.Response(504, text=ANGIE_504, headers={"Server": "angie"})
+            return httpx2.Response(200, json={"ok": True, "events": []})
+
+        bot = _bot(handler)
+        with caplog.at_level(logging.WARNING, logger="vkworkspace.client.bot"):
+            assert await bot.get_events() == []
+        assert "HTTP 504 (" in caplog.text
+        assert "Server: angie" in caplog.text
+        assert TOKEN not in caplog.text
+        await bot.close()
+
+    async def test_answer_without_telling_headers_or_body(self):
+        bot = _bot(_answer(503), retry_on_5xx=None)
+        with pytest.raises(VKTeamsHTTPError) as info:
+            await bot.get_chat_info("c@x")
+        assert info.value.details.endswith(" ms")
+        assert "body" not in info.value.details
         await bot.close()
