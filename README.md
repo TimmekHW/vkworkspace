@@ -961,7 +961,7 @@ await bot.send_text(chat_id, "Hello!", parse_mode="HTML")
 await bot.send_text(chat_id, "Hi", reply_msg_id=msg_id)               # Reply
 await bot.send_text(chat_id, "Hi", reply_msg_id=[id1, id2])           # Multi-reply
 await bot.send_text(chat_id, "Hi", forward_chat_id=cid, forward_msg_id=mid)  # Forward
-await bot.send_text(chat_id, "Hi", request_id="unique-123")           # Idempotent send
+await bot.send_text(chat_id, "Hi", request_id="unique-123")           # requestId; no protection against duplicates
 await bot.send_text_with_deeplink(chat_id, "Open", deeplink="payload")  # Deeplink
 await bot.edit_text(chat_id, msg_id, "Updated")
 await bot.delete_messages(chat_id, msg_id)

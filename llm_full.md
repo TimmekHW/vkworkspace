@@ -114,7 +114,7 @@ await bot.send_text(
     parse_mode=...,  # "HTML" / "MarkdownV2" / None
     format_=None,  # offset/length formatting
     parent_topic=None,  # send in thread
-    request_id=None,  # idempotency key
+    request_id=None,  # requestId for the server; NOT an idempotency key
 )
 ```
 
@@ -133,7 +133,7 @@ await bot.send_file(
     parse_mode=...,              # "HTML" / "MarkdownV2" / None
     format_=None,                # offset/length formatting
     parent_topic=None,           # send in thread
-    request_id=None,             # idempotency key
+    request_id=None,             # requestId; NOT an idempotency key, a repeat makes a duplicate
 )
 ```
 

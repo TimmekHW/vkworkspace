@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- The documentation called `request_id` of `send_text`, `send_file` and `send_voice` an idempotency key that prevents duplicate messages. It is not: the server creates a new message for every call with the same `request_id`, so a repeated send is still a duplicate.
+
 ## [2.3.0] - 2026-12-01
 
 An HTTP error in the log now says who returned it — the server or a proxy on the way. Behaviour does not change.

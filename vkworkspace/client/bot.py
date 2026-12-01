@@ -1034,7 +1034,9 @@ class Bot:
                 Defaults to ``bot.parse_mode``.
             format_: Offset/length formatting (``FormatBuilder`` or raw dict).
             parent_topic: Send inside a thread.
-            request_id: Idempotency key — prevents duplicate messages.
+            request_id: Passed to the server as ``requestId``. It does not
+                protect against duplicates: the server creates a new message
+                for every call with the same ``request_id``.
 
         Returns:
             APIResponse with ``msg_id`` and ``ok`` status.
@@ -1181,7 +1183,9 @@ class Bot:
             parse_mode: Parse mode for caption.
             format_: Offset/length formatting for caption.
             parent_topic: Send inside a thread.
-            request_id: Idempotency key.
+            request_id: Passed to the server as ``requestId``. It does not
+                protect against duplicates: the server creates a new message
+                for every call with the same ``request_id``.
 
         Returns:
             APIResponse with ``msg_id``, ``file_id``, ``ok``.
@@ -1242,7 +1246,9 @@ class Bot:
             forward_msg_id: Message ID(s) to forward.
             inline_keyboard_markup: Inline keyboard.
             parent_topic: Send inside a thread.
-            request_id: Idempotency key.
+            request_id: Passed to the server as ``requestId``. It does not
+                protect against duplicates: the server creates a new message
+                for every call with the same ``request_id``.
 
         Returns:
             APIResponse with ``msg_id``, ``file_id``, ``ok``.

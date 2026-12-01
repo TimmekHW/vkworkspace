@@ -347,7 +347,7 @@ def section_bot(
         "parse_mode": '"HTML" / "MarkdownV2" / None',
         "format_": "offset/length formatting",
         "parent_topic": "send in thread",
-        "request_id": "idempotency key",
+        "request_id": "requestId for the server; NOT an idempotency key",
     }
     for p in send_text_params:
         comment = st_comments.get(p["name"], "")
@@ -402,7 +402,7 @@ await bot.send_file(
     parse_mode=...,              # "HTML" / "MarkdownV2" / None
     format_=None,                # offset/length formatting
     parent_topic=None,           # send in thread
-    request_id=None,             # idempotency key
+    request_id=None,             # requestId; NOT an idempotency key, a repeat makes a duplicate
 )
 ```
 

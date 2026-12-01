@@ -953,7 +953,7 @@ await bot.send_text(chat_id, "Привет!", parse_mode="HTML")
 await bot.send_text(chat_id, "Ответ", reply_msg_id=msg_id)               # Ответ
 await bot.send_text(chat_id, "Ответ", reply_msg_id=[id1, id2])           # Мульти-ответ
 await bot.send_text(chat_id, "Пересылка", forward_chat_id=cid, forward_msg_id=mid)  # Пересылка
-await bot.send_text(chat_id, "Привет", request_id="unique-123")           # Идемпотентная отправка
+await bot.send_text(chat_id, "Привет", request_id="unique-123")           # requestId; от дублей не защищает
 await bot.send_text_with_deeplink(chat_id, "Открой", deeplink="payload")  # Deeplink
 await bot.edit_text(chat_id, msg_id, "Обновлено")
 await bot.delete_messages(chat_id, msg_id)
