@@ -5,7 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [2.4.0] - 2026-12-02
+
+A bot can choose to deliver every message at least once: a lost message is worse for it than a duplicate. Nothing changes for bots that do not turn it on.
+
+### Added
+
+- **`Bot(at_least_once=True)`** — a message rather twice than never. `send_text`, `send_text_with_deeplink`, `send_file` and `send_voice` are repeated after an unknown outcome too — HTTP 504, read timeout, dropped connection, `"Request timed out"` — within `retry_on_5xx` and the deadline of the call. Off by default: without it the library never sends a message twice and may lose one. `create_chat` and `threads_add` are never repeated after an unknown outcome. When the retries run out with the outcome still unknown, the call raises `VKTeamsOutcomeUnknown`.
 
 ### Fixed
 
@@ -551,6 +557,7 @@ On stop, handlers that are still running get 10 seconds to finish before they ar
 - Inline keyboard builder utility
 - 10 example bots (echo, keyboard, FSM, middleware, proxy, diagnostic, API tester, etc.)
 
+[2.4.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.0.0...v2.1.0

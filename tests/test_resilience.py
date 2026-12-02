@@ -817,3 +817,146 @@ class TestAnswerCallbackQuery:
         assert resp.ok
         assert calls == ["messages/answerCallbackQuery"]
         await bot.close()
+
+
+# ── at_least_once: a message rather twice than never ───────────────────
+
+CHAT_OK = {"ok": True, "sn": "chat@x"}
+THREAD_OK = {"ok": True, "threadId": "t1"}
+
+
+class TestAtLeastOnce:
+    @pytest.mark.parametrize(
+        "step",
+        [httpx2.ReadTimeout(""), httpx2.RemoteProtocolError(DROPPED), 504, TIMED_OUT],
+        ids=["read-timeout", "dropped", "http-504", "request-timed-out"],
+    )
+    async def test_message_is_sent_again_after_an_unknown_outcome(self, step):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True)
+        handler, calls = _script(step, OK)
+        _own_clients(bot, handler)
+        resp = await bot.send_text("c@x", "hi")
+        assert resp.msg_id == "m1"
+        assert calls == ["messages/sendText"] * 2
+        await bot.close()
+
+    async def test_every_message_send_is_covered(self):
+        sends = [
+            (
+                "messages/sendTextWithDeeplink",
+                lambda b: b.send_text_with_deeplink("c@x", "hi", deeplink="d"),
+            ),
+            ("messages/sendFile", lambda b: b.send_file("c@x", file_id="f1")),
+            ("messages/sendVoice", lambda b: b.send_voice("c@x", file_id="v1")),
+        ]
+        for endpoint, call in sends:
+            bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True)
+            handler, calls = _script(504, OK)
+            _own_clients(bot, handler)
+            await call(bot)
+            assert calls == [endpoint] * 2
+            await bot.close()
+
+    async def test_chat_and_thread_are_never_repeated_after_an_unknown_outcome(self):
+        creates = [
+            ("chats/createChat", lambda b: b.create_chat("Инцидент", members=["a@x"]), CHAT_OK),
+            ("threads/add", lambda b: b.threads_add("c@x", "m1"), THREAD_OK),
+        ]
+        for endpoint, call, ok in creates:
+            bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True)
+            handler, calls = _script(504, ok)
+            _own_clients(bot, handler)
+            with pytest.raises(VKTeamsOutcomeUnknown):
+                await call(bot)
+            assert calls == [endpoint]
+            await bot.close()
+
+    async def test_default_never_sends_a_message_twice(self):
+        bot = Bot(token=TOKEN, api_url=API_URL)
+        assert bot.at_least_once is False
+        handler, calls = _script(504, OK)
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown):
+            await bot.send_text("c@x", "hi")
+        assert calls == ["messages/sendText"]
+        await bot.close()
+
+    async def test_retries_used_up_end_in_an_unknown_outcome(self, backoff_delays):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True, retry_on_5xx=2)
+        handler, calls = _script(504)
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown) as info:
+            await bot.send_text("c@x", "hi")
+        assert isinstance(info.value, VKTeamsHTTPError)
+        assert info.value.status_code == 504
+        assert len(calls) == 3
+        assert backoff_delays == [1, 2]
+        await bot.close()
+
+    async def test_unknown_then_not_sent_is_still_an_unknown_outcome(self):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True, retry_on_5xx=1)
+        handler, calls = _script(httpx2.ReadTimeout(""), httpx2.ConnectError("refused"))
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown) as info:
+            await bot.send_text("c@x", "hi")
+        assert isinstance(info.value, VKTeamsNetworkError)
+        assert "ConnectError" in info.value.message
+        assert len(calls) == 2
+        await bot.close()
+
+    async def test_not_sent_only_is_a_plain_error(self):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True, retry_on_5xx=1)
+        handler, calls = _script(httpx2.ConnectError(""))
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsNetworkError) as info:
+            await bot.send_text("c@x", "hi")
+        assert not isinstance(info.value, VKTeamsOutcomeUnknown)
+        assert len(calls) == 2
+        await bot.close()
+
+    async def test_no_retries_configured_means_one_attempt(self):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True, retry_on_5xx=None)
+        handler, calls = _script(504, OK)
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown):
+            await bot.send_text("c@x", "hi")
+        assert len(calls) == 1
+        await bot.close()
+
+    async def test_repeats_stay_within_the_deadline(self, monkeypatch):
+        clock = [1000.0]
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+        calls: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            calls.append("x")
+            clock[0] += 30.0  # the server kept the request for the whole read timeout
+            raise httpx2.ReadTimeout("")
+
+        bot = Bot(token=TOKEN, api_url=API_URL, timeout=30, retry_on_5xx=3, at_least_once=True)
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown):
+            await bot.send_text("c@x", "hi")
+        assert len(calls) == 2  # 30 s + 30 s is past the 55 s deadline
+        await bot.close()
+
+    async def test_upload_that_cannot_rewind_is_sent_once(self):
+        class OneShot(io.BytesIO):
+            def seekable(self) -> bool:
+                return False
+
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True)
+        handler, calls = _script(504, OK)
+        _own_clients(bot, handler)
+        with pytest.raises(VKTeamsOutcomeUnknown):
+            await bot.send_file("c@x", file=OneShot(b"data"))
+        assert len(calls) == 1
+        await bot.close()
+
+    async def test_other_methods_are_unchanged(self):
+        bot = Bot(token=TOKEN, api_url=API_URL, at_least_once=True)
+        handler, calls = _script(httpx2.ReadTimeout(""), OK)
+        _own_clients(bot, handler)
+        await bot.edit_text("c@x", "m1", "new")
+        assert calls == ["messages/editText"] * 2
+        await bot.close()

@@ -183,6 +183,7 @@ bot = Bot(
     parse_mode="HTML",          # Default parse mode for all messages (None = plain text)
     retry_on_5xx=3,             # Retry up to 3 times on 5xx and network errors (None = disabled)
     format_fallback=True,       # Resend a message rejected with «Format error» (False = raise)
+    at_least_once=False,        # True = resend after an unknown outcome too (a duplicate is possible)
     verify_ssl=True,            # Trust what the machine trusts (False = insecure, last resort)
     mincifry=True,              # Trust the Минцифры root CA (on-premise VK Teams in Russia)
 )
@@ -226,6 +227,14 @@ bot = Bot(token="TOKEN", api_url="URL", retry_on_5xx=None) # Disabled
 | The outcome is unknown: read timeout, «Server disconnected without sending a response», HTTP 504 (the gateway stopped waiting for the server), `"Request timed out"` | every method except `sendText`, `sendTextWithDeeplink`, `sendFile`, `sendVoice`, `createChat`, `threads/add` — a repeat could create a duplicate |
 
 A creating method with an unknown outcome raises `VKTeamsOutcomeUnknown` (see [Errors](#errors)). `answerCallbackQuery` is called once, without retries: its `queryId` is single-use, and acknowledging a press a few seconds later is pointless.
+
+Rather a message twice than never? Turn on `at_least_once`:
+
+```python
+bot = Bot(token="TOKEN", api_url="URL", at_least_once=True)
+```
+
+Then `send_text`, `send_text_with_deeplink`, `send_file` and `send_voice` are repeated after an unknown outcome too (HTTP 504, read timeout, dropped connection, `"Request timed out"`), within `retry_on_5xx` and the deadline of the call. A message may arrive twice: the server has no protection against duplicates, and `request_id` does not provide one. `create_chat` and `threads_add` are never repeated after an unknown outcome. If the retries run out and the outcome is still unknown, `VKTeamsOutcomeUnknown` is raised.
 
 Retries stay within the deadline of the call (below): when there is no time left for another attempt, the call fails.
 

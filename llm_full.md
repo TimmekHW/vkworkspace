@@ -1,7 +1,7 @@
 # vkworkspace — Complete LLM Reference
 
 > Async Python framework for VK Teams (VK Workspace) bots, inspired by aiogram 3.
-> Version 2.3.0 · Python 3.11+ · `pip install vkworkspace`
+> Version 2.4.0 · Python 3.11+ · `pip install vkworkspace`
 
 **Этот файл — полная справка по фреймворку vkworkspace.**
 Отдайте его целиком в ChatGPT, Claude или любую другую LLM и попросите написать бота — модель сможет использовать все возможности фреймворка без дополнительной документации.
@@ -57,6 +57,7 @@ bot = Bot(
     verify_ssl=True,  # OS trust by default; a CA bundle path; False = insecure
     mincifry=None,  # trust the Минцифры root CA shipped with the package
     format_fallback=True,  # resend a message rejected with «Format error»
+    at_least_once=False,
 )
 ```
 
@@ -906,6 +907,8 @@ except VKTeamsNetworkError:
   `send_text`, `send_text_with_deeplink`, `send_file`, `send_voice`, `create_chat`,
   `threads_add` — repeating those could create a duplicate, so they raise `VKTeamsOutcomeUnknown`.
   `answer_callback_query` is called once, without retries.
+  `Bot(at_least_once=True)` repeats the message sends after an unknown outcome too (a message
+  may arrive twice); `create_chat` and `threads_add` are never repeated after one.
 - **«Format error»** (`format_fallback=True`): a message the server rejects for broken markup is
   resent with repaired HTML, then as plain text. Do not write your own try/except for it.
   Pass formatted text as a `Text` tree (`from_markdown(...)`, `Text(...)`), not as a rendered

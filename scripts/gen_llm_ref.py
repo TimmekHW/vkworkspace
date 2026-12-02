@@ -1217,6 +1217,8 @@ except VKTeamsNetworkError:
   `send_text`, `send_text_with_deeplink`, `send_file`, `send_voice`, `create_chat`,
   `threads_add` — repeating those could create a duplicate, so they raise `VKTeamsOutcomeUnknown`.
   `answer_callback_query` is called once, without retries.
+  `Bot(at_least_once=True)` repeats the message sends after an unknown outcome too (a message
+  may arrive twice); `create_chat` and `threads_add` are never repeated after one.
 - **«Format error»** (`format_fallback=True`): a message the server rejects for broken markup is
   resent with repaired HTML, then as plain text. Do not write your own try/except for it.
   Pass formatted text as a `Text` tree (`from_markdown(...)`, `Text(...)`), not as a rendered

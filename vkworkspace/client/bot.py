@@ -69,18 +69,19 @@ _OUTCOME_UNKNOWN_ERRORS = (
     httpx2.WriteError,
     httpx2.RemoteProtocolError,
 )
-# Methods that create something new on every call. They are not repeated when
-# the outcome of the previous attempt is unknown.
-_NON_REPEATABLE = frozenset(
+# Methods that send a message. Like the rest of _NON_REPEATABLE they are not
+# repeated after an unknown outcome — unless Bot(at_least_once=True).
+_MESSAGE_SENDS = frozenset(
     {
         "messages/sendText",
         "messages/sendTextWithDeeplink",
         "messages/sendFile",
         "messages/sendVoice",
-        "chats/createChat",
-        "threads/add",
     }
 )
+# Methods that create something new on every call. They are not repeated when
+# the outcome of the previous attempt is unknown.
+_NON_REPEATABLE = _MESSAGE_SENDS | frozenset({"chats/createChat", "threads/add"})
 # Methods called once, without retries. A button press is acknowledged once:
 # its queryId is single-use, and the answer is useless after a few seconds.
 _SINGLE_ATTEMPT = frozenset({"messages/answerCallbackQuery"})
@@ -99,6 +100,11 @@ def _not_repeated(endpoint: str, exc: Exception) -> VKTeamsOutcomeUnknown | None
     """The error of a call not repeated because its outcome is unknown, else ``None``."""
     if endpoint not in _NON_REPEATABLE or not _outcome_unknown(exc):
         return None
+    return _as_unknown(endpoint, exc)
+
+
+def _as_unknown(endpoint: str, exc: Exception) -> VKTeamsOutcomeUnknown | None:
+    """*exc* as the library error marked as one whose outcome is unknown."""
     if isinstance(exc, VKTeamsAPIError):
         return VKTeamsOutcomeUnknown._of(exc)
     if isinstance(exc, httpx2.HTTPError):
@@ -361,6 +367,7 @@ class Bot:
         verify_ssl: bool | str | Path | ssl.SSLContext = True,
         mincifry: bool | None = None,
         format_fallback: bool = True,
+        at_least_once: bool = False,
     ) -> None:
         """
         Args:
@@ -409,6 +416,14 @@ class Bot:
                 ``<`` and ``&``, nesting the server does not render), and if
                 that is rejected too, the text goes without markup. A warning
                 is logged. ``False`` = raise :class:`VKTeamsAPIError` at once.
+            at_least_once: Deliver every message at least once: ``send_text``,
+                ``send_text_with_deeplink``, ``send_file`` and ``send_voice``
+                are repeated after an unknown outcome too (HTTP 504, read
+                timeout, dropped connection, ``"Request timed out"``), within
+                ``retry_on_5xx`` and the deadline of the call. A message may
+                then arrive twice. ``create_chat`` and ``threads_add`` are never
+                repeated after an unknown outcome. ``False`` (default) = a
+                message is never sent twice by the library, and may be lost.
         """
         self.token = token
         self.api_url = api_url.rstrip("/")
@@ -424,6 +439,7 @@ class Bot:
         self.mincifry = resolve_mincifry(mincifry) or is_mincifry_alias(verify_ssl)
         self._verify = normalize_verify(verify_ssl, mincifry=self.mincifry)
         self.format_fallback = format_fallback
+        self.at_least_once = at_least_once
         self.request_middlewares: list[RequestMiddleware] = []
         self._rate_limiter: RateLimiter | None = RateLimiter(rate_limit) if rate_limit else None
         self._session: httpx2.AsyncClient | None = None
@@ -668,29 +684,16 @@ class Bot:
             None if files else t0 + self._read_budget(endpoint, params) + self.DEADLINE_MARGIN
         )
         logger.debug("→ %s", endpoint)
+        maybe_done = False  # an attempt may have been carried out by the server
 
         for attempt in range(max_attempts):
             try:
                 data = await self._call(endpoint, url, params, files, give_up_at)
-            except Exception as exc:
-                if not self._is_retryable(endpoint, exc):
-                    unknown = _not_repeated(endpoint, exc)
-                    if unknown is not None:
-                        raise unknown from unknown.original
-                    raise
-                if attempt >= max_attempts - 1:
-                    if isinstance(exc, VKTeamsAPIError) and max_attempts > 1:
-                        logger.error(
-                            "Server error from %s persisted after %d attempts: %s (params: %s)",
-                            endpoint,
-                            max_attempts,
-                            exc.message,
-                            {k: v for k, v in (params or {}).items() if k != "token"},
-                        )
-                    raise
-                delay = _jittered(min(2**attempt, 8))
-                if give_up_at is not None and time.monotonic() + delay >= give_up_at:
-                    raise  # no time left for another attempt
+            except Exception as exc:  # noqa: BLE001 - _pause_or_raise re-raises what is not retried
+                maybe_done = maybe_done or _outcome_unknown(exc)
+                delay = self._pause_or_raise(
+                    endpoint, params, exc, attempt, max_attempts, give_up_at, maybe_done
+                )
                 logger.warning(
                     "%s from %s (attempt %d/%d), retrying in %.1fs...",
                     self._failure_label(exc),
@@ -705,6 +708,46 @@ class Bot:
                 return data
 
         raise RuntimeError("unreachable")  # pragma: no cover - loop returns or raises
+
+    def _pause_or_raise(
+        self,
+        endpoint: str,
+        params: dict[str, Any] | None,
+        exc: Exception,
+        attempt: int,
+        max_attempts: int,
+        give_up_at: float | None,
+        maybe_done: bool,
+    ) -> float:
+        """Seconds to wait before the next attempt; raises when the call ends with *exc*.
+
+        *maybe_done* is true when some attempt may have been carried out by the
+        server: a creating call that ends then raises
+        :class:`~vkworkspace.exceptions.VKTeamsOutcomeUnknown`.
+        """
+        if not self._is_retryable(endpoint, exc):
+            unknown = _not_repeated(endpoint, exc)
+            if unknown is not None:
+                raise unknown from unknown.original
+            raise exc
+        last = attempt >= max_attempts - 1
+        delay = 0.0 if last else _jittered(min(2**attempt, 8))
+        out_of_time = give_up_at is not None and time.monotonic() + delay >= give_up_at
+        if last or out_of_time:
+            if maybe_done and endpoint in _NON_REPEATABLE:
+                unknown = _as_unknown(endpoint, exc)
+                if unknown is not None:
+                    raise unknown from unknown.original
+            if last and isinstance(exc, VKTeamsAPIError) and max_attempts > 1:
+                logger.error(
+                    "Server error from %s persisted after %d attempts: %s (params: %s)",
+                    endpoint,
+                    max_attempts,
+                    exc.message,
+                    {k: v for k, v in (params or {}).items() if k != "token"},
+                )
+            raise exc
+        return delay
 
     async def _call(
         self,
@@ -795,8 +838,13 @@ class Bot:
                 budget += float(self.poll_time)
         return budget
 
-    @staticmethod
-    def _is_retryable(endpoint: str, exc: BaseException) -> bool:
+    def _repeats_unknown(self, endpoint: str) -> bool:
+        """Whether *endpoint* is repeated after an attempt with an unknown outcome."""
+        if endpoint in _MESSAGE_SENDS:
+            return self.at_least_once
+        return endpoint not in _NON_REPEATABLE
+
+    def _is_retryable(self, endpoint: str, exc: BaseException) -> bool:
         """Whether a failed attempt may be repeated.
 
         * the request was not sent (connect / proxy / pool errors) — always;
@@ -805,7 +853,8 @@ class Bot:
           the gateway stopped waiting for the server, ``"Request timed out"``)
           — unless the method creates something new on every call
           (see ``_NON_REPEATABLE``); such a call raises
-          :class:`~vkworkspace.exceptions.VKTeamsOutcomeUnknown`.
+          :class:`~vkworkspace.exceptions.VKTeamsOutcomeUnknown`. With
+          ``at_least_once`` the message sends (``_MESSAGE_SENDS``) are repeated.
 
         Methods in ``_SINGLE_ATTEMPT`` are never repeated.
         """
@@ -814,14 +863,14 @@ class Bot:
         if isinstance(exc, httpx2.HTTPStatusError):
             status = exc.response.status_code
             if status == 504:
-                return endpoint not in _NON_REPEATABLE
+                return self._repeats_unknown(endpoint)
             return status >= 500
         if isinstance(exc, VKTeamsAPIError):
             if exc.message.startswith("Server error"):
                 return True
-            return exc.message.startswith("Request timed out") and endpoint not in _NON_REPEATABLE
+            return exc.message.startswith("Request timed out") and self._repeats_unknown(endpoint)
         if isinstance(exc, _OUTCOME_UNKNOWN_ERRORS):
-            return endpoint not in _NON_REPEATABLE
+            return self._repeats_unknown(endpoint)
         return False
 
     @staticmethod

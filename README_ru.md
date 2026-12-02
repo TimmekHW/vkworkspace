@@ -183,6 +183,7 @@ bot = Bot(
     parse_mode="HTML",          # Режим парсинга по умолчанию (None = обычный текст)
     retry_on_5xx=3,             # До 3 повторов при 5xx и сетевых ошибках (None = отключено)
     format_fallback=True,       # Переотправить сообщение, отклонённое с «Format error» (False = исключение)
+    at_least_once=False,        # True = повторять отправку и после неизвестного результата (возможен дубль)
     verify_ssl=True,            # Доверять тому же, чему доверяет машина (False = небезопасно, крайний случай)
     mincifry=True,              # Доверять корню Минцифры (on-premise VK Teams в РФ)
 )
@@ -226,6 +227,14 @@ bot = Bot(token="TOKEN", api_url="URL", retry_on_5xx=None)  # Отключено
 | Результат неизвестен: таймаут чтения, «Server disconnected without sending a response», HTTP 504 (шлюз не дождался сервера), `"Request timed out"` | для всех, кроме `sendText`, `sendTextWithDeeplink`, `sendFile`, `sendVoice`, `createChat`, `threads/add` — повтор может создать дубль |
 
 Создающий метод с неизвестным результатом поднимает `VKTeamsOutcomeUnknown` (см. [Ошибки](#ошибки)). `answerCallbackQuery` вызывается один раз, без повторов: `queryId` одноразовый, а подтверждение нажатия через несколько секунд уже не нужно.
+
+Сообщение лучше получить дважды, чем не получить вовсе? Включите `at_least_once`:
+
+```python
+bot = Bot(token="TOKEN", api_url="URL", at_least_once=True)
+```
+
+Тогда `send_text`, `send_text_with_deeplink`, `send_file` и `send_voice` повторяются и после неизвестного результата (HTTP 504, таймаут чтения, обрыв, `"Request timed out"`) — в пределах `retry_on_5xx` и предела времени вызова. Сообщение может прийти дважды: защиты от дублей на сервере нет, `request_id` её не даёт. `create_chat` и `threads_add` после неизвестного результата не повторяются никогда. Если повторы кончились, а результат так и неизвестен, поднимается `VKTeamsOutcomeUnknown`.
 
 Повторы укладываются в предел времени вызова (см. ниже): когда времени на новую попытку не осталось, вызов завершается ошибкой.
 
