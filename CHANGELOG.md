@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.1] - 2026-12-08
+
+Two fixes. Nothing else changes.
+
+### Fixed
+
+- **A chat action that failed to send broke the handler.** One failed `chats/sendActions` call inside `async with message.typing()`, `ChatActionSender` or `@typing_action` — a 504 from the gateway, a dropped connection — raised when the block ended. A reply sent after the block was lost, and a handler with a catch-all around the block reported an error after its work was done. The indicator also stopped for the rest of the block. A failed send is now logged (a `WARNING` the first time in a block, then `DEBUG`) and sent again on the next interval; the handler never sees it.
+- A cancellation of the handler that arrived while the indicator was being stopped was swallowed, and the handler went on.
+- **The bot token appeared in logs.** With `INFO` logging, httpx2 logged each file download URL with its `token=` parameter, and `FileDownloadError.url` kept it too. Both now show `token=***`.
+
 ## [2.4.0] - 2026-12-02
 
 A bot can choose to deliver every message at least once: a lost message is worse for it than a duplicate. Nothing changes for bots that do not turn it on.

@@ -13,7 +13,7 @@ from vkworkspace.types.message import MentionPayload, Message
 from vkworkspace.types.user import Contact, UserInfo
 from vkworkspace.utils.text import md
 
-TOKEN = "001.3033835949.2221539346:1000001942"
+TOKEN = "001.0123456789.0123456789:1000000001"
 API_URL = "https://api.teams.vkteams.test/bot/v1"
 AVATAR = "https://ub.teams.vkteams.test/get/?targetSn=1000001942&size=256"
 

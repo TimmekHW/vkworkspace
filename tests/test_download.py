@@ -7,6 +7,7 @@ correct behaviour: the token is appended to the URL string and sent verbatim.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,8 @@ from vkworkspace.exceptions import FileDownloadError
 
 pytestmark = pytest.mark.asyncio
 
-# On‑prem bot token — note the ``:`` that must survive to the wire.
-TOKEN = "001.3033835949.2221539346:1000001942"
+# A bot token in the on-prem format — note the ``:`` that must survive to the wire.
+TOKEN = "001.0123456789.0123456789:1000000001"
 API_URL = "https://api.teams.vkteams.test/bot/v1"
 FILE_URL = "https://ub.teams.vkteams.test/files/get/fvbxHASH_-x/api-ms-win-core-handle-l1-1-0.dll"
 PAYLOAD = b"MZ\x90\x00\x03binary-dll-bytes"
@@ -45,8 +46,26 @@ async def test_token_colon_not_percent_encoded():
 
     assert data == PAYLOAD
     assert captured["query"] == f"token={TOKEN}"
-    assert ":1000001942" in captured["query"]
+    assert ":1000000001" in captured["query"]
     assert "%3A" not in captured["query"]
+
+
+async def test_token_is_masked_in_the_request_log_and_the_error(caplog: pytest.LogCaptureFixture):
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(500)
+
+    bot = _bot(handler)
+    with (
+        caplog.at_level(logging.INFO, logger="httpx2"),
+        pytest.raises(FileDownloadError) as error,
+    ):
+        await bot.download_file_by_url(FILE_URL)
+    await bot.close()
+
+    assert "HTTP Request: GET" in caplog.text
+    assert TOKEN not in caplog.text
+    assert "?token=***" in caplog.text
+    assert error.value.url == f"{FILE_URL}?token=***"
 
 
 async def test_download_by_file_id_resolves_info():

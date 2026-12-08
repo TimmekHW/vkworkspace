@@ -159,6 +159,30 @@ def _response_details(response: httpx2.Response, seconds: float, secret: str) ->
     return text.replace(secret, "***") if secret else text
 
 
+_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&#\s\"']*")
+
+
+def _hide_token(text: str) -> str:
+    """*text* with every ``token=…`` query parameter replaced by ``token=***``."""
+    return _TOKEN_IN_URL.sub(r"\1***", text)
+
+
+class _HideTokenInURLs(logging.Filter):
+    """Masks ``token=`` in the request lines httpx2 logs: file download URLs carry it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and any("token=" in str(a) for a in record.args):
+            record.args = tuple(
+                _hide_token(str(a)) if "token=" in str(a) else a for a in record.args
+            )
+        return True
+
+
+_httpx2_logger = logging.getLogger("httpx2")
+if not any(isinstance(f, _HideTokenInURLs) for f in _httpx2_logger.filters):
+    _httpx2_logger.addFilter(_HideTokenInURLs())
+
+
 class _ClientState:
     """Bookkeeping for an ``httpx2.AsyncClient`` created by :class:`Bot`."""
 
@@ -1872,6 +1896,7 @@ class Bot:
             target = f"{url}{sep}token={self.token}"
 
         name = filename or _filename_from_url(url) or "file"
+        shown = _hide_token(target)
         max_attempts = (self.retry_on_5xx or 0) + 1
         last_exc: Exception | None = None
 
@@ -1883,7 +1908,7 @@ class Bot:
                 async with self._tracked(session), session.stream("GET", target) as resp:
                     if resp.status_code >= 500 and attempt < max_attempts - 1:
                         last_exc = FileDownloadError(
-                            url=target,
+                            url=shown,
                             message=f"HTTP {resp.status_code} from file host",
                         )
                         delay = _jittered(min(2**attempt, 8))
@@ -1898,7 +1923,7 @@ class Bot:
                     if resp.status_code != 200:
                         await resp.aread()
                         raise FileDownloadError(
-                            url=target,
+                            url=shown,
                             message=(
                                 f"HTTP {resp.status_code} from file host "
                                 f"(is the token valid / not percent‑encoded?)"
@@ -1912,12 +1937,12 @@ class Bot:
                         friendly_ssl_hint(host, mincifry=self.mincifry)
                     ) from exc
                 if attempt >= max_attempts - 1:
-                    raise FileDownloadError(url=target, message=_describe(exc)) from exc
+                    raise FileDownloadError(url=shown, message=_describe(exc)) from exc
                 last_exc = exc
                 await asyncio.sleep(_jittered(min(2**attempt, 8)))
 
         raise FileDownloadError(  # pragma: no cover - loop always returns/raises
-            url=target,
+            url=shown,
             message=str(last_exc) if last_exc else "download failed",
         )
 

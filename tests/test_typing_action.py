@@ -1,6 +1,7 @@
 """Tests for @typing_action decorator and ChatActionSender."""
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -178,6 +179,86 @@ class TestChatActionSender:
         async with sender:
             await asyncio.sleep(0.02)
         bot.send_actions.assert_called()
+
+
+class TestFailedChatAction:
+    """A chat action that fails to send never reaches the handler."""
+
+    @staticmethod
+    def _bot_failing_once() -> SimpleNamespace:
+        # The second send fails, as a 504 from the gateway would after the retries.
+        return SimpleNamespace(
+            send_actions=AsyncMock(side_effect=[None, RuntimeError("HTTP 504"), None, None, None])
+        )
+
+    @pytest.mark.asyncio
+    async def test_block_and_the_reply_after_it_go_on(self, caplog):
+        bot = self._bot_failing_once()
+        replies: list[str] = []
+        with caplog.at_level(logging.WARNING, logger="vkworkspace.utils.actions"):
+            async with ChatActionSender(bot=bot, chat_id="c1", interval=0.01):  # type: ignore[arg-type]
+                await asyncio.sleep(0.05)
+                replies.append("inside")
+            replies.append("after")
+        assert replies == ["inside", "after"]
+        assert bot.send_actions.call_count >= 3  # still sent after the failure
+        assert "Chat c1: chat action 'typing' was not sent: RuntimeError: HTTP 504" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_message_typing_with_a_reply_inside(self):
+        """The incident bot's shape: replies inside ``async with message.typing()``."""
+        from vkworkspace.types.message import Message
+
+        bot = self._bot_failing_once()
+        msg = Message(msgId="1", chat={"chatId": "chat-1", "type": "group"})  # type: ignore[arg-type]
+        msg.set_bot(bot)  # type: ignore[arg-type]
+        outcome: list[str] = []
+        try:
+            async with msg.typing(interval=0.01):
+                await asyncio.sleep(0.05)
+                outcome.append("report published")
+        except Exception as exc:  # noqa: BLE001 - the handler's own catch-all
+            outcome.append(f"error: {exc}")
+        assert outcome == ["report published"]
+
+    @pytest.mark.asyncio
+    async def test_decorator_returns_the_handler_result(self):
+        event = _make_event()
+        event.bot = self._bot_failing_once()
+
+        @typing_action(interval=0.01)
+        async def handler(ev: SimpleNamespace) -> str:
+            await asyncio.sleep(0.05)
+            return "done"
+
+        assert await handler(event) == "done"
+
+    @pytest.mark.asyncio
+    async def test_cancelling_the_handler_while_the_sender_stops_is_kept(self):
+        stopping = asyncio.Event()
+
+        async def slow_to_stop(chat_id: str, action: str) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                stopping.set()
+                await asyncio.sleep(0.2)
+                raise
+
+        bot = SimpleNamespace(send_actions=slow_to_stop)
+        after: list[str] = []
+
+        async def handler() -> None:
+            async with ChatActionSender(bot=bot, chat_id="c1"):  # type: ignore[arg-type]
+                await asyncio.sleep(0.01)
+            after.append("went on")
+
+        task = asyncio.create_task(handler())
+        await stopping.wait()  # the block is over, the sender is being stopped
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert after == []
 
 
 class TestMessageTyping:

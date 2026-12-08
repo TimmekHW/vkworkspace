@@ -20,13 +20,16 @@ Provides two ways to show a chat action indicator:
     # Or via Message shortcut:
     async with message.typing():
         result = await slow_computation()
+
+A chat action that fails to send is logged and sent again on the next
+interval; it never raises into the handler.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import functools
+import logging
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Self
 
@@ -34,6 +37,33 @@ from vkworkspace.enums.chat_action import ChatAction
 
 if TYPE_CHECKING:
     from vkworkspace.client.bot import Bot
+
+logger = logging.getLogger(__name__)
+
+
+async def _send_until_cancelled(bot: Any, chat_id: str, action: str, interval: float) -> None:
+    """Send *action* every *interval* seconds; a failed send is logged, not raised."""
+    failures = 0
+    while True:
+        try:
+            await bot.send_actions(chat_id, action)
+        except Exception as exc:  # noqa: BLE001 - an indicator must not break the handler
+            failures += 1
+            log = logger.warning if failures == 1 else logger.debug
+            reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            log("Chat %s: chat action %r was not sent: %s", chat_id, action, reason)
+        await asyncio.sleep(interval)
+
+
+async def _stop(task: asyncio.Task[None]) -> None:
+    """Cancel the sending task and wait for it, keeping a cancellation of the caller."""
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise
 
 
 def typing_action(
@@ -75,18 +105,11 @@ def typing_action(
             if not chat_id or not bot:
                 return await fn(event, **kwargs)
 
-            async def _keep_sending() -> None:
-                while True:
-                    await bot.send_actions(chat_id, str(action))
-                    await asyncio.sleep(interval)
-
-            task = asyncio.create_task(_keep_sending())
+            task = asyncio.create_task(_send_until_cancelled(bot, chat_id, str(action), interval))
             try:
                 return await fn(event, **kwargs)
             finally:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await _stop(task)
 
         return wrapper
 
@@ -139,21 +162,16 @@ class ChatActionSender:
         self.interval = interval
         self._task: asyncio.Task[None] | None = None
 
-    async def _keep_sending(self) -> None:
-        while True:
-            await self.bot.send_actions(self.chat_id, self.action)
-            await asyncio.sleep(self.interval)
-
     async def __aenter__(self) -> Self:
-        self._task = asyncio.create_task(self._keep_sending())
+        self._task = asyncio.create_task(
+            _send_until_cancelled(self.bot, self.chat_id, self.action, self.interval)
+        )
         return self
 
     async def __aexit__(self, *args: object) -> None:
-        if self._task is not None:
-            self._task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        task, self._task = self._task, None
+        if task is not None:
+            await _stop(task)
 
     # ── Convenience constructors ──────────────────────────────────
 
