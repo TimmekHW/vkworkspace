@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
+from .._privacy import validation_summary
 from .base import BaseFilter
 
 logger = logging.getLogger(__name__)
@@ -229,12 +230,13 @@ class _CallbackDataFilter(BaseFilter):
         try:
             parsed = self._factory.unpack(raw)
         except (ValueError, ValidationError) as exc:
+            reason = validation_summary(exc.errors()) if isinstance(exc, ValidationError) else exc
             logger.warning(
-                "Button data %r has the prefix of %s but does not fit it: %s",
-                raw,
+                "Button data with the prefix of %s does not fit it: %s",
                 self._factory.__name__,
-                exc,
+                reason,
             )
+            logger.debug("Data of that button: %r", raw)
             return False
 
         # Apply magic-filter rule if provided

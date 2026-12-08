@@ -114,6 +114,10 @@ class CallbackAnswerMiddleware(BaseMiddleware):
         text: Default toast text.
         show_alert: Default: an alert instead of a toast.
         url: Default URL to open.
+        wait: ``False`` — send the answer in the background: neither the
+            handler nor the next updates of its conversation wait for the
+            server (see :meth:`CallbackQuery.answer`). Useful where the
+            server answers slowly or never.
 
     The flag ``callback_answer`` of a handler — ``{"pre": True, "text": "…"}``,
     or ``False`` to answer nothing — overrides these for that handler. The
@@ -127,11 +131,14 @@ class CallbackAnswerMiddleware(BaseMiddleware):
         text: str | None = None,
         show_alert: bool | None = None,
         url: str | None = None,
+        *,
+        wait: bool = True,
     ) -> None:
         self.pre = pre
         self.text = text
         self.show_alert = show_alert
         self.url = url
+        self.wait = wait
 
     async def __call__(
         self,
@@ -179,4 +186,5 @@ class CallbackAnswerMiddleware(BaseMiddleware):
             text=callback_answer.text or "",
             show_alert=bool(callback_answer.show_alert),
             url=callback_answer.url,
+            wait=self.wait,
         )

@@ -159,8 +159,10 @@ async def test_memory_storage_close_keeps_the_data():
 
 async def test_memory_storage_warns_once_about_data_redis_would_refuse(caplog):
     storage = MemoryStorage()
-    key = StorageKey("b", "c", "u")
+    key = StorageKey("b", "ivanov@corp.test", "ivanov@corp.test")
     with caplog.at_level(logging.WARNING, logger="vkworkspace.fsm.storage.memory"):
         await storage.set_data(key, {"lock": object()})
         await storage.set_data(key, {"lock": object()})
     assert caplog.text.count("cannot be stored as JSON") == 1
+    assert "FSM data of private chat #" in caplog.text
+    assert "ivanov" not in caplog.text

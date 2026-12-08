@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.1.0] - 2026-12-08
+
+### Added
+
+- **`query.answer(..., wait=False)`** and **`CallbackAnswerMiddleware(wait=False)`** — the answer to a button press goes in the background: neither the handler nor the next updates of its conversation wait for the server. For a server that answers `answerCallbackQuery` slowly or never. An answer still on its way is cancelled when the bot closes.
+- **`Bot.create_task(coro)`** — a background task for as long as the bot is open: `Bot.close()` cancels what still runs before it closes the HTTP clients, and an error the task ends with is logged.
+
+### Security
+
+- **The library no longer logs personal data above DEBUG.** At WARNING and ERROR it logged the ids of people (a handler running long, a chat action that failed, FSM data that JSON cannot hold), the text of a message after «Format error», the parameters of a request after a persisting server error, a raw event it could not read, the data of a button that did not fit its factory and the values of a Redis message that did not fit its model. Now a group chat is named by its id (`…@chat.agent`) and a private chat or a person by a pseudonym (`#1a2b3c4d`, the same for one id within a process only); texts, parameters, raw events and values are logged at DEBUG.
+
 ## [3.0.0] - 2026-12-08
 
 **The library takes on the routing, the order and the failures, the way aiogram does.** Middlewares, filters, error handlers, application data, hooks, FSM states, scenes, class-based handlers and translations work as in aiogram 3; the updates of a conversation are handled in order by the library itself, however long a handler runs; a failure the bot cannot see — a filter that matches everything, a button that reaches no handler, an error handler that never runs — is an error or a log line now.
@@ -126,6 +137,14 @@ Errors of the FSM storage and of parsing an event now reach the error handlers t
 - `start_polling(handle_as_tasks=...)`: every update is handled in its own task. The parameter is kept until 4.0 to say so.
 - The 60-second limit after which a running handler stopped holding back its chat (`Dispatcher.CHAT_ORDER_TIMEOUT`, kept until 4.0 to say so).
 - The 2.0 upgrading notes no longer offer `handle_as_tasks=False`.
+
+## [2.4.2] - 2026-12-08
+
+One fix. Nothing else changes.
+
+### Security
+
+- **The library no longer logs personal data above DEBUG.** At WARNING and ERROR it logged the ids of people (a chat action that failed, a handler running for more than 60 seconds), the text of a message after «Format error», the parameters of a request after a persisting server error, a raw event it could not read and the values of a Redis message that did not fit its model. Now a group chat is named by its id (`…@chat.agent`) and a private chat by a pseudonym (`#1a2b3c4d`, the same for one id within a process only); texts, parameters, raw events and values are logged at DEBUG.
 
 ## [2.4.1] - 2026-12-08
 
@@ -681,7 +700,9 @@ bot._session = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
 - Inline keyboard builder utility
 - 10 example bots (echo, keyboard, FSM, middleware, proxy, diagnostic, API tester, etc.)
 
+[3.1.0]: https://github.com/TimmekHW/vkworkspace/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.1...v3.0.0
+[2.4.2]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.2.0...v2.3.0

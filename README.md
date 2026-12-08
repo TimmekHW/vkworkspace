@@ -312,7 +312,11 @@ When the server rejects a message with «Format error», the bot resends it inst
 
 Where the text without markup comes from: for a message passed as a `Text` tree — from the tree (`as_plain()`): links as `text (url)`, list items with `•`, no asterisks or brackets. A ready MarkdownV2 string has no tree, so only its escaping is removed and the markup characters stay. Formatted text is better passed as a tree.
 
-The user gets the message, the log gets a `WARNING` with the original text. `Bot(format_fallback=False)` turns it off.
+The user gets the message, the log gets a `WARNING` — without the text of the message, which is logged at DEBUG. `Bot(format_fallback=False)` turns it off.
+
+### Logs and personal data
+
+Above DEBUG the library logs no personal data: no ids of people, texts of messages, parameters of requests, raw events or values of fields. A group chat is named by its id (`…@chat.agent`), a private chat and a person by a pseudonym such as `#1a2b3c4d`: the same for one id within a process and meaningless outside it. The details for debugging are at DEBUG on the `vkworkspace` logger.
 
 ### SSL verification (Минцифры / private CA)
 
@@ -500,7 +504,7 @@ Every update is handled in its own task, so a slow or stuck handler never delays
 
 If the handlers of a group chat change state the chat shares (one ticket or one incident per chat) and the outcome depends on the order, use `Dispatcher(fsm_strategy="chat")`. In a private chat the chat and the user are the same, so the choice makes no difference. Updates without an author — members joined or left, chat info changed — belong to their chat.
 
-The next update of a conversation waits for the previous handler however long it runs: the order is never broken. While an update waits, a WARNING is logged every 60 seconds of that handler's run — whose conversation, which update is being handled and how many wait for it (`Dispatcher.SLOW_HANDLER_WARNING`, `None` = no warnings). Bot methods have deadlines of their own; an outside call that may hang needs a deadline from the handler — `async with asyncio.timeout(120):`, for instance.
+The next update of a conversation waits for the previous handler however long it runs: the order is never broken. While an update waits, a WARNING is logged every 60 seconds of that handler's run — whose conversation (a group chat by its id, a private one by a pseudonym), which update is being handled and how many wait for it (`Dispatcher.SLOW_HANDLER_WARNING`, `None` = no warnings). Bot methods have deadlines of their own; an outside call that may hang needs a deadline from the handler — `async with asyncio.timeout(120):`, for instance.
 
 ```python
 await dp.start_polling(
@@ -978,6 +982,8 @@ The layout is aiogram's: `button()` fills a row up to 8 buttons, `adjust(1, 2)` 
 
 `query.answer()` returns `True` or `False` and does not raise: on a server that answers every `answerCallbackQuery` with «Server error», the handler still does its work. The failure is logged — a WARNING the first time.
 
+`await query.answer("Saved", wait=False)` sends the answer in the background and returns at once: neither the handler nor the next updates of its conversation wait for the server. It is for a server that answers slowly or never. An answer still on its way is cancelled when the bot closes.
+
 So that no button is left spinning, register `CallbackAnswerMiddleware`: it answers a press after its handler (or before), even when the handler fails.
 
 ```python
@@ -985,6 +991,7 @@ from vkworkspace.utils import CallbackAnswer, CallbackAnswerMiddleware
 
 dp.callback_query.middleware(CallbackAnswerMiddleware())         # presses a handler took
 dp.callback_query.outer_middleware(CallbackAnswerMiddleware())   # every press
+dp.callback_query.middleware(CallbackAnswerMiddleware(wait=False))  # answered in the background
 
 @router.callback_query(F.callback_data == "save")
 async def save(query: CallbackQuery, callback_answer: CallbackAnswer) -> None:

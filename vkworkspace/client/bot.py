@@ -10,7 +10,14 @@ import random
 import re
 import ssl
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+)
 from pathlib import Path
 from typing import Any, BinaryIO, Self
 from urllib.parse import urlsplit
@@ -18,6 +25,7 @@ from urllib.parse import urlsplit
 import httpx2
 from pydantic import ValidationError
 
+from vkworkspace._privacy import chat_label, validation_summary
 from vkworkspace.client.ssl_utils import (
     friendly_ssl_hint,
     is_mincifry_alias,
@@ -489,6 +497,7 @@ class Bot:
         self._session: httpx2.AsyncClient | None = None
         self._poll_session: httpx2.AsyncClient | None = None
         self._clients: dict[httpx2.AsyncClient, _ClientState] = {}
+        self._background: set[asyncio.Task[Any]] = set()
         self._last_event_id: int = 0
         self._user_cache: dict[str, UserInfo] = {}
         self._me: BotInfo | None = None
@@ -603,7 +612,29 @@ class Bot:
             if state.retired and state.in_flight == 0:
                 await self._close_client(client)
 
+    def create_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Run *coro* in the background, for as long as the bot is open.
+
+        :meth:`close` cancels what is still running before it closes the HTTP
+        clients: a request in flight does not outlive them. An error the task
+        ends with is logged.
+        """
+        task = asyncio.get_running_loop().create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background_done)
+        return task
+
+    def _background_done(self, task: asyncio.Task[Any]) -> None:
+        self._background.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.error("A background task of the bot failed", exc_info=exc)
+
     async def close(self) -> None:
+        tasks = list(self._background)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         for client in list(self._clients):
             await self._close_client(client)
         if self._session and not self._session.is_closed:
@@ -708,11 +739,9 @@ class Bot:
                     if _is_format_error(again):
                         continue
                     raise
-                logger.warning(
-                    "«Format error» from %s: the message was sent %s. Text: %.300r",
-                    endpoint,
-                    how,
-                    params.get("text", params.get("caption")),
+                logger.warning("«Format error» from %s: the message was sent %s", endpoint, how)
+                logger.debug(
+                    "Text of that message: %.300r", params.get("text", params.get("caption"))
                 )
                 return data
             raise
@@ -795,12 +824,13 @@ class Bot:
                     raise unknown from unknown.original
             if last and isinstance(exc, VKTeamsAPIError) and max_attempts > 1:
                 logger.error(
-                    "Server error from %s persisted after %d attempts: %s (params: %s)",
+                    "Server error from %s persisted after %d attempts: %s (parameters: %s)",
                     endpoint,
                     max_attempts,
                     exc.message,
-                    params or {},
+                    ", ".join(sorted(params or {})) or "none",
                 )
+                logger.debug("Parameters of that request: %s", params or {})
             raise exc
         return delay
 
@@ -1108,11 +1138,11 @@ class Bot:
                 skipped += 1
                 event_id = raw.get("eventId") if isinstance(raw, dict) else None
                 logger.error(
-                    "Event %s skipped — it does not match the Bot API format (%s). Raw: %.500r",
+                    "Event %s skipped — it does not match the Bot API format (%s)",
                     event_id,
-                    "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()),
-                    raw,
+                    validation_summary(exc.errors()),
                 )
+                logger.debug("Raw event %s: %.500r", event_id, raw)
                 if isinstance(event_id, int) and event_id > self._last_event_id:
                     self._last_event_id = event_id
                 continue
@@ -1588,7 +1618,8 @@ class Bot:
                 return
             if following == cursor:
                 logger.warning(
-                    "chats/getMembers returned the same cursor twice for %s — stopping", chat_id
+                    "chats/getMembers returned the same cursor twice for %s — stopping",
+                    chat_label(chat_id),
                 )
                 return
             cursor = following

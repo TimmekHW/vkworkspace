@@ -775,6 +775,7 @@ async def on_confirm(query: CallbackQuery):
     await query.answer("Done!")                    # toast notification; returns True/False
     await query.answer("Sure?", show_alert=True)   # popup alert
     await query.answer(url="https://example.com")  # open URL
+    await query.answer("Saved", wait=False)        # in the background: nobody waits for the server
 
     # Edit the message that had the button
     if query.message:
@@ -788,6 +789,7 @@ To answer every press automatically:
 from vkworkspace.utils import CallbackAnswer, CallbackAnswerMiddleware
 
 dp.callback_query.middleware(CallbackAnswerMiddleware())   # after the handler, even if it failed
+dp.callback_query.middleware(CallbackAnswerMiddleware(wait=False))  # answered in the background
 
 @router.callback_query(F.callback_data == "save")
 async def save(query: CallbackQuery, callback_answer: CallbackAnswer):

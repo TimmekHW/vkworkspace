@@ -358,6 +358,7 @@ class TestFormatFallback:
         assert sent[1]["text"].count("<b>") == sent[1]["text"].count("</b>")
         assert sent[1]["text"].count("<i>") == sent[1]["text"].count("</i>")
         assert "the message was sent with repaired HTML" in caplog.text
+        assert "Итог" not in caplog.text  # the text of a message is logged at DEBUG only
         await bot.close()
 
     async def test_plain_text_when_repaired_html_is_rejected_too(self, sent, caplog):

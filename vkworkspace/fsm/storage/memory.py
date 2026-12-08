@@ -8,6 +8,7 @@ from typing import Any
 
 from pydantic_core import to_jsonable_python
 
+from ..._privacy import conversation_label
 from .base import BaseStorage, StorageKey
 
 logger = logging.getLogger(__name__)
@@ -68,8 +69,8 @@ class MemoryStorage(BaseStorage):
         except (TypeError, ValueError) as exc:
             self._warned_json = True
             logger.warning(
-                "FSM data of chat %s cannot be stored as JSON (%s): it works in "
+                "FSM data of %s cannot be stored as JSON (%s): it works in "
                 "MemoryStorage, RedisStorage will refuse it",
-                key.chat_id,
+                conversation_label(key.chat_id, key.user_id),
                 exc,
             )

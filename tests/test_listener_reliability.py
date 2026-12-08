@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 from typing import Any
@@ -60,7 +61,7 @@ def test_each_process_gets_a_consumer_name_of_its_own():
     assert listener.consumer.endswith(f"-{os.getpid()}")
 
 
-async def test_a_message_that_does_not_fit_the_model_goes_to_dead_letter_at_once():
+async def test_a_message_that_does_not_fit_the_model_goes_to_dead_letter_at_once(caplog):
     redis = _BlockingRedis(decode_responses=True)
     listener = _listener(redis)
     calls: list[Any] = []
@@ -69,16 +70,19 @@ async def test_a_message_that_does_not_fit_the_model_goes_to_dead_letter_at_once
     async def on_task(bot: Any, data: Task) -> None:
         calls.append(data)
 
-    await redis.xadd("tasks", {"n": "not a number"})
+    await redis.xadd("tasks", {"n": "secret-value-42"})
 
     async def dead() -> bool:
         return await redis.xlen("tasks:dead") == 1
 
-    await _run_until(listener, dead)
+    with caplog.at_level(logging.WARNING, logger="vkworkspace.listener"):
+        await _run_until(listener, dead)
     assert calls == []
     (_, fields), *_ = await redis.xrange("tasks:dead")
     assert fields["_delivery_count"] == "1"
-    assert "n" in fields["_reason"]
+    assert "secret-value-42" in fields["_reason"]  # the dead letter keeps the whole reason
+    assert "does not fit the model: n: Input should be a valid integer" in caplog.text
+    assert "secret-value-42" not in caplog.text
 
 
 async def test_max_retries_counts_every_attempt():

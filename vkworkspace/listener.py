@@ -87,6 +87,9 @@ import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from pydantic import ValidationError
+
+from vkworkspace._privacy import validation_summary
 from vkworkspace.client.bot import Bot
 from vkworkspace.dispatcher.event.handler import HookObject
 
@@ -102,7 +105,22 @@ def _default_consumer() -> str:
 
 
 class _Invalid(Exception):
-    """The message does not fit the handler's model: a retry cannot help."""
+    """The message does not fit the handler's model: a retry cannot help.
+
+    ``str()`` is the full reason, for the dead letter; :attr:`summary` names
+    the fields and the problems without their values, for the log.
+    """
+
+    def __init__(self, reason: str, summary: str) -> None:
+        super().__init__(reason)
+        self.summary = summary
+
+
+def _summary(exc: Exception) -> str:
+    """Why a message did not fit its model, without the values of its fields."""
+    if isinstance(exc, ValidationError):
+        return validation_summary(exc.errors())
+    return type(exc).__name__
 
 
 class RedisListener:
@@ -406,12 +424,12 @@ class RedisListener:
             try:
                 validated: Any = model(**data) if model is not None else data
             except (TypeError, ValueError) as exc:
-                raise _Invalid(str(exc)) from exc
+                raise _Invalid(str(exc), _summary(exc)) from exc
             await func(self.bot, validated)
             await redis.xack(stream, self.group, msg_id)
             logger.debug("ACK %s:%s", stream, msg_id)
         except _Invalid as exc:
-            logger.warning("%s:%s does not fit the model: %s", stream, msg_id, exc)
+            logger.warning("%s:%s does not fit the model: %s", stream, msg_id, exc.summary)
             await self._dead_letter(redis, stream, msg_id, 1, reason=str(exc))
         except Exception:
             logger.exception("Handler failed for %s:%s — will retry", stream, msg_id)

@@ -169,4 +169,7 @@ async def test_a_press_with_the_prefix_that_does_not_fit_is_logged(caplog):
         assert packed == "pick:red::0:"
         assert await dp.feed_update(_Bot(), _press(packed)) == "red"
         assert await dp.feed_update(_Bot(), _press("pick:blue::0:")) is UNHANDLED
-    assert "has the prefix of Pick but does not fit it" in caplog.text
+    assert (
+        "Button data with the prefix of Pick does not fit it: color: Input should be" in caplog.text
+    )
+    assert "blue" not in caplog.text  # the data of a button is logged at DEBUG only

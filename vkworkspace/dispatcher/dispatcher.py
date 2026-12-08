@@ -10,6 +10,7 @@ import time
 import warnings
 from typing import Any
 
+from .._privacy import conversation_label
 from ..enums.event_type import EventType
 from ..exceptions import InvalidToken, VKTeamsAPIError, VKTeamsHTTPError, VKWorkspaceError
 from ..fsm.context import FSMContext
@@ -127,12 +128,8 @@ def _refuse_misspelled_parameters(data: dict[str, Any]) -> None:
 
 
 def _conversation(key: StorageKey) -> str:
-    """Chat and user of a key, for the log."""
-    if key.chat_id and key.user_id:
-        return f"Chat {key.chat_id}, user {key.user_id}"
-    if key.chat_id:
-        return f"Chat {key.chat_id}"
-    return f"User {key.user_id}"
+    """The conversation of a key for the log, without the ids of people."""
+    return conversation_label(key.chat_id, key.user_id)
 
 
 def _reason(exc: BaseException) -> str:
@@ -565,13 +562,14 @@ class Dispatcher(Router):
             warned += 1
             tail = self._tails.get(key)
             logger.warning(
-                "%s: the handler of update %s has been running for %.0fs; "
+                "The handler of update %s (%s) has been running for %.0fs; "
                 "%d update(s) are waiting for it",
-                _conversation(key),
                 previous.event_id,
+                _conversation(key),
                 time.monotonic() - previous.began_at,
                 tail.number - previous.number if tail is not None else 1,
             )
+            logger.debug("%s: chat %r, user %r", _conversation(key), key.chat_id, key.user_id)
 
     async def _wait_handler_tasks(self, timeout: float | None) -> None:
         """Let running handlers finish; cancel the ones still running after *timeout*.

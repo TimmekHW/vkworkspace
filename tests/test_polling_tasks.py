@@ -149,14 +149,15 @@ async def test_a_long_handler_holds_its_conversation_and_is_reported(caplog):
     bot = _Feed([_message(1, "a@x"), _message(2, "a@x")], [_message(3, "a@x"), _message(4, "a@x")])
     with caplog.at_level(logging.WARNING, logger="vkworkspace.dispatcher.dispatcher"):
         task = asyncio.create_task(dp._polling(bot))
-        await _until(lambda: caplog.text.count("the handler of update 1") >= 3)
+        await _until(lambda: caplog.text.count("The handler of update 1 (") >= 3)
         assert handled == []  # nobody went past m1
         release.set()
         await _until(lambda: len(handled) == 4)
     assert handled == ["m1", "m2", "m3", "m4"]
-    assert "Chat a@x, user a@x: the handler of update 1 has been running for" in caplog.text
+    assert "The handler of update 1 (private chat #" in caplog.text
+    assert "a@x" not in caplog.text  # the id of a person is not in a WARNING
     assert "3 update(s) are waiting for it" in caplog.text
-    assert "the handler of update 2" not in caplog.text  # m3 waits for m2 without logging
+    assert "The handler of update 2" not in caplog.text  # m3 waits for m2 without logging
     await _stop(dp, task)
 
 
