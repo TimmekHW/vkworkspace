@@ -51,6 +51,8 @@ private_*.py
 *credentials*
 *credential*
 *token*
+# a source module, not a secret
+!vkworkspace/utils/token.py
 *.key
 *.pem
 *.p12
