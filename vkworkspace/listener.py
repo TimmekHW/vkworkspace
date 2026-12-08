@@ -86,6 +86,9 @@ import signal
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from pydantic import ValidationError
+
+from vkworkspace._privacy import validation_summary
 from vkworkspace.client.bot import Bot
 
 logger = logging.getLogger(__name__)
@@ -396,7 +399,17 @@ class RedisListener:
                 data[k] = v
 
         try:
-            validated: Any = model(**data) if model is not None else data
+            try:
+                validated: Any = model(**data) if model is not None else data
+            except ValidationError as exc:
+                logger.error(
+                    "%s:%s does not fit the model: %s — will retry",
+                    stream,
+                    msg_id,
+                    validation_summary(exc.errors()),
+                )
+                logger.debug("Fields of %s:%s: %s", stream, msg_id, data)
+                return
             await func(self.bot, validated)
             await redis.xack(stream, self.group, msg_id)
             logger.debug("ACK %s:%s", stream, msg_id)

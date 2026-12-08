@@ -202,7 +202,9 @@ class TestFailedChatAction:
             replies.append("after")
         assert replies == ["inside", "after"]
         assert bot.send_actions.call_count >= 3  # still sent after the failure
-        assert "Chat c1: chat action 'typing' was not sent: RuntimeError: HTTP 504" in caplog.text
+        assert "Chat action 'typing' to private chat #" in caplog.text
+        assert "was not sent: RuntimeError: HTTP 504" in caplog.text
+        assert "c1" not in caplog.text  # the id of a private chat is the id of a person
 
     @pytest.mark.asyncio
     async def test_message_typing_with_a_reply_inside(self):

@@ -33,6 +33,7 @@ import logging
 from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any, Self
 
+from vkworkspace._privacy import chat_label
 from vkworkspace.enums.chat_action import ChatAction
 
 if TYPE_CHECKING:
@@ -51,7 +52,7 @@ async def _send_until_cancelled(bot: Any, chat_id: str, action: str, interval: f
             failures += 1
             log = logger.warning if failures == 1 else logger.debug
             reason = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            log("Chat %s: chat action %r was not sent: %s", chat_id, action, reason)
+            log("Chat action %r to %s was not sent: %s", action, chat_label(chat_id), reason)
         await asyncio.sleep(interval)
 
 

@@ -291,6 +291,21 @@ class TestRetries:
         assert len(calls) == 3
         await bot.close()
 
+    async def test_a_persisting_server_error_is_logged_without_the_values(self, caplog):
+        bot = Bot(token=TOKEN, api_url=API_URL)
+        handler, calls = _script({"ok": False, "description": "Server error: id=0x1"})
+        _own_clients(bot, handler)
+        with (
+            caplog.at_level(logging.ERROR, logger="vkworkspace.client.bot"),
+            pytest.raises(VKTeamsAPIError),
+        ):
+            await bot.send_text("ivanov@corp.test", "secret-text-42")
+        assert f"persisted after {len(calls)} attempts" in caplog.text
+        assert "chatId" in caplog.text
+        assert "ivanov" not in caplog.text
+        assert "secret-text-42" not in caplog.text
+        await bot.close()
+
     async def test_4xx_and_api_errors_are_not_repeated(self):
         bot = Bot(token=TOKEN, api_url=API_URL)
         handler, calls = _script({"ok": False, "description": "Permission denied"}, OK)
@@ -472,6 +487,7 @@ class TestUnreadableEvent:
         assert bot._last_event_id == 3
         assert "Event 2 skipped" in caplog.text
         assert "type: Field required" in caplog.text
+        assert "no type" not in caplog.text  # the raw event is logged at DEBUG only
         await bot.close()
 
     async def test_polling_moves_past_a_bad_event_instead_of_asking_for_it_forever(self):

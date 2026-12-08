@@ -8,6 +8,7 @@ import signal
 import time
 from typing import Any
 
+from .._privacy import conversation_label
 from ..enums.event_type import EventType
 from ..types.callback_query import CallbackQuery
 from ..types.chat_member_event import (
@@ -390,9 +391,9 @@ class Dispatcher(Router):
             await asyncio.wait({task}, timeout=remaining)
         if not task.done():
             logger.warning(
-                "Chat %s: a handler has been running for more than %gs — "
+                "A handler in %s has been running for more than %gs — "
                 "update %s is handled without waiting for it",
-                chat_id,
+                conversation_label(chat_id or "", ""),
                 self.CHAT_ORDER_TIMEOUT,
                 update.event_id,
             )

@@ -145,7 +145,9 @@ async def test_handler_that_never_returns_does_not_silence_its_chat(caplog):
         task = asyncio.create_task(dp._polling(bot, tasks_shutdown_timeout=0.05))
         await _until(lambda: len(handled) == 3)
     assert handled == ["m2", "m3", "m4"]  # still in arrival order
-    assert "Chat a@x: a handler has been running for more than 0.05s" in caplog.text
+    assert "A handler in private chat #" in caplog.text
+    assert "has been running for more than 0.05s" in caplog.text
+    assert "a@x" not in caplog.text  # the id of a private chat is the id of a person
     assert "update 2 is handled without waiting" in caplog.text
     assert "update 3 is handled without waiting" not in caplog.text  # m3 waited for m2, not m1
     await _stop(dp, task)

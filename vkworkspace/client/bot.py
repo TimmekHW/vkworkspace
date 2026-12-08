@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import httpx2
 from pydantic import ValidationError
 
+from vkworkspace._privacy import chat_label, validation_summary
 from vkworkspace.client.ssl_utils import (
     friendly_ssl_hint,
     is_mincifry_alias,
@@ -677,11 +678,9 @@ class Bot:
                     if _is_format_error(again):
                         continue
                     raise
-                logger.warning(
-                    "«Format error» from %s: the message was sent %s. Text: %.300r",
-                    endpoint,
-                    how,
-                    params.get("text", params.get("caption")),
+                logger.warning("«Format error» from %s: the message was sent %s", endpoint, how)
+                logger.debug(
+                    "Text of that message: %.300r", params.get("text", params.get("caption"))
                 )
                 return data
             raise
@@ -763,13 +762,15 @@ class Bot:
                 if unknown is not None:
                     raise unknown from unknown.original
             if last and isinstance(exc, VKTeamsAPIError) and max_attempts > 1:
+                shown = {k: v for k, v in (params or {}).items() if k != "token"}
                 logger.error(
-                    "Server error from %s persisted after %d attempts: %s (params: %s)",
+                    "Server error from %s persisted after %d attempts: %s (parameters: %s)",
                     endpoint,
                     max_attempts,
                     exc.message,
-                    {k: v for k, v in (params or {}).items() if k != "token"},
+                    ", ".join(sorted(shown)) or "none",
                 )
+                logger.debug("Parameters of that request: %s", shown)
             raise exc
         return delay
 
@@ -1057,11 +1058,11 @@ class Bot:
                 skipped += 1
                 event_id = raw.get("eventId") if isinstance(raw, dict) else None
                 logger.error(
-                    "Event %s skipped — it does not match the Bot API format (%s). Raw: %.500r",
+                    "Event %s skipped — it does not match the Bot API format (%s)",
                     event_id,
-                    "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()),
-                    raw,
+                    validation_summary(exc.errors()),
                 )
+                logger.debug("Raw event %s: %.500r", event_id, raw)
                 if isinstance(event_id, int) and event_id > self._last_event_id:
                     self._last_event_id = event_id
                 continue
@@ -1537,7 +1538,8 @@ class Bot:
                 return
             if following == cursor:
                 logger.warning(
-                    "chats/getMembers returned the same cursor twice for %s — stopping", chat_id
+                    "chats/getMembers returned the same cursor twice for %s — stopping",
+                    chat_label(chat_id),
                 )
                 return
             cursor = following

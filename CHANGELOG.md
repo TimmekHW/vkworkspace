@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.2] - 2026-12-08
+
+One fix. Nothing else changes.
+
+### Security
+
+- **The library no longer logs personal data above DEBUG.** At WARNING and ERROR it logged the ids of people (a chat action that failed, a handler running for more than 60 seconds), the text of a message after «Format error», the parameters of a request after a persisting server error, a raw event it could not read and the values of a Redis message that did not fit its model. Now a group chat is named by its id (`…@chat.agent`) and a private chat by a pseudonym (`#1a2b3c4d`, the same for one id within a process only); texts, parameters, raw events and values are logged at DEBUG.
+
 ## [2.4.1] - 2026-12-08
 
 Two fixes. Nothing else changes.
