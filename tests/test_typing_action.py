@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -202,9 +203,12 @@ class TestFailedChatAction:
             replies.append("after")
         assert replies == ["inside", "after"]
         assert bot.send_actions.call_count >= 3  # still sent after the failure
-        assert "Chat action 'typing' to private chat #" in caplog.text
-        assert "was not sent: RuntimeError: HTTP 504" in caplog.text
-        assert "c1" not in caplog.text  # the id of a private chat is the id of a person
+        # The id of a private chat is the id of a person: only a pseudonym is logged.
+        assert re.search(
+            r"Chat action 'typing' to private chat #[0-9a-f]{8} was not sent: "
+            r"RuntimeError: HTTP 504",
+            caplog.text,
+        )
 
     @pytest.mark.asyncio
     async def test_message_typing_with_a_reply_inside(self):
