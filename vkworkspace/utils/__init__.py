@@ -1,3 +1,5 @@
+from .actions import ChatActionMiddleware, ChatActionSender, typing_action
+from .callback_answer import CallbackAnswer, CallbackAnswerMiddleware
 from .format_builder import FormatBuilder
 from .keyboard import InlineKeyboardBuilder, InlineKeyboardButton
 from .scheduler import Scheduler
@@ -15,6 +17,14 @@ from .text import (
     Text,
     Underline,
     UnorderedList,
+    as_key_value,
+    as_line,
+    as_list,
+    as_marked_list,
+    as_marked_section,
+    as_numbered_list,
+    as_numbered_section,
+    as_section,
     html,
     md,
     split_text,
@@ -22,6 +32,10 @@ from .text import (
 
 __all__ = [
     "Bold",
+    "CallbackAnswer",
+    "CallbackAnswerMiddleware",
+    "ChatActionMiddleware",
+    "ChatActionSender",
     "Code",
     "FormatBuilder",
     "InlineKeyboardBuilder",
@@ -38,7 +52,16 @@ __all__ = [
     "Text",
     "Underline",
     "UnorderedList",
+    "as_key_value",
+    "as_line",
+    "as_list",
+    "as_marked_list",
+    "as_marked_section",
+    "as_numbered_list",
+    "as_numbered_section",
+    "as_section",
     "html",
     "md",
     "split_text",
+    "typing_action",
 ]

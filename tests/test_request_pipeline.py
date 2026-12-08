@@ -226,6 +226,40 @@ class TestRequestMiddlewares:
         assert bot.request_middlewares == [outer, inner]
         await bot.close()
 
+    async def test_middleware_never_sees_the_token_and_the_server_gets_it(self):
+        sent: dict[str, str] = {}
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            sent.update(_form(request))
+            return httpx2.Response(200, json=OK)
+
+        bot = _bot(handler)
+        seen: list[dict[str, Any]] = []
+
+        @bot.request_middleware
+        async def log(make_request, endpoint, params, files):
+            seen.append(dict(params))
+            return await make_request(endpoint, params, files)
+
+        await bot.send_text("c@x", "hi")
+        assert "token" not in seen[0]
+        assert sent["token"] == bot.token
+        await bot.close()
+
+    async def test_me_asks_the_server_once(self):
+        calls: list[str] = []
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            calls.append(request.url.path)
+            return httpx2.Response(200, json={"ok": True, "userId": "1000000001", "nick": "bot"})
+
+        bot = _bot(handler)
+        first = await bot.me()
+        assert (await bot.me()) is first
+        assert first.user_id == "1000000001"
+        assert len(calls) == 1
+        await bot.close()
+
     async def test_middleware_can_change_the_request_and_the_answer(self):
         seen: dict[str, str] = {}
 

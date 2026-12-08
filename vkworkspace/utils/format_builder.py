@@ -26,6 +26,7 @@ Or find substrings automatically::
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 # VK Teams mutually exclusive styles — overlapping ranges with these
@@ -227,3 +228,7 @@ class FormatBuilder:
         """
         self.validate()
         return {k: list(v) for k, v in self._spans.items()}
+
+    def to_json(self) -> str:
+        """:meth:`build` as JSON — what ``format_=builder`` sends."""
+        return json.dumps(self.build(), ensure_ascii=False)

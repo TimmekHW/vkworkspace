@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import logging
 import re
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
 from typing import Any, ClassVar, Self
+from uuid import UUID
 
 from pydantic import BaseModel, ValidationError
 
 from .base import BaseFilter
+
+logger = logging.getLogger(__name__)
 
 
 class CallbackData(BaseFilter):
@@ -16,6 +23,15 @@ class CallbackData(BaseFilter):
         @router.callback_query(CallbackData("confirm"))
         @router.callback_query(CallbackData(re.compile(r"^action_\\d+$")))
     """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        if "prefix" in kwargs:
+            msg = (
+                f"{cls.__name__}: typed callback data is CallbackDataFactory here: "
+                f'class {cls.__name__}(CallbackDataFactory, prefix="...")'
+            )
+            raise TypeError(msg)
+        super().__init_subclass__(**kwargs)
 
     def __init__(self, data: str | re.Pattern[str]) -> None:
         self.data = data
@@ -59,7 +75,10 @@ class CallbackDataFactory(BaseModel):
             await query.answer(f"Buying product {callback_data.id}")
 
     The packed string format is ``prefix:value1:value2:...``,
-    e.g. ``"product:buy:42"``.
+    e.g. ``"product:buy:42"``. ``None`` packs as an empty value, an enum as
+    its value, a ``bool`` as ``1``/``0``, a ``UUID`` as its hex. A value with
+    the separator in it cannot be packed (``ValueError``): such a button
+    would never reach its handler.
     """
 
     __callback_prefix__: ClassVar[str]
@@ -77,8 +96,25 @@ class CallbackDataFactory(BaseModel):
                 f"{cls.__name__} must define a prefix: "
                 f'class {cls.__name__}(CallbackDataFactory, prefix="...")'
             )
+        if sep in prefix:
+            msg = f"{cls.__name__}: the separator {sep!r} cannot be part of the prefix {prefix!r}"
+            raise ValueError(msg)
         cls.__callback_prefix__ = prefix
         cls.__callback_sep__ = sep
+
+    def _encode_value(self, key: str, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, Enum):
+            return str(value.value)
+        if isinstance(value, UUID):
+            return value.hex
+        if isinstance(value, bool):
+            return str(int(value))
+        if isinstance(value, int | str | float | Decimal | Fraction):
+            return str(value)
+        msg = f"{key}={value!r}: a {type(value).__name__} cannot be packed into callback data"
+        raise ValueError(msg)
 
     def pack(self) -> str:
         """Serialize to a callback_data string.
@@ -94,7 +130,15 @@ class CallbackDataFactory(BaseModel):
         """
         sep = self.__callback_sep__
         parts = [self.__callback_prefix__]
-        parts.extend(str(getattr(self, name)) for name in type(self).model_fields)
+        for name in type(self).model_fields:
+            encoded = self._encode_value(name, getattr(self, name))
+            if sep in encoded:
+                msg = (
+                    f"{name}={encoded!r} holds the separator {sep!r}: the button would "
+                    "not reach its handler. Use another sep= or another value."
+                )
+                raise ValueError(msg)
+            parts.append(encoded)
         return sep.join(parts)
 
     @classmethod
@@ -128,7 +172,11 @@ class CallbackDataFactory(BaseModel):
                 f"{cls.__name__}: expected {len(field_names)} values, got {len(values)}"
             )
 
-        return cls(**dict(zip(field_names, values, strict=True)))
+        payload: dict[str, Any] = {}
+        for name, value in zip(field_names, values, strict=True):
+            nullable = _nullable(cls.model_fields[name].annotation)
+            payload[name] = None if value == "" and nullable else value
+        return cls(**payload)
 
     @classmethod
     def filter(cls, rule: Any = None) -> _CallbackDataFilter:
@@ -180,16 +228,28 @@ class _CallbackDataFilter(BaseFilter):
 
         try:
             parsed = self._factory.unpack(raw)
-        except (ValueError, ValidationError):
+        except (ValueError, ValidationError) as exc:
+            logger.warning(
+                "Button data %r has the prefix of %s but does not fit it: %s",
+                raw,
+                self._factory.__name__,
+                exc,
+            )
             return False
 
         # Apply magic-filter rule if provided
-        if self._rule is not None and hasattr(self._rule, "resolve"):
-            try:
-                if not self._rule.resolve(parsed):
-                    return False
-            except (AttributeError, KeyError, TypeError, ValueError):
-                return False
+        if (
+            self._rule is not None
+            and hasattr(self._rule, "resolve")
+            and not self._rule.resolve(parsed)
+        ):
+            return False
 
         # Inject parsed callback_data into handler kwargs
         return {"callback_data": parsed}
+
+
+def _nullable(annotation: Any) -> bool:
+    """Whether a field type admits ``None``: ``int | None``, ``Optional[int]``."""
+    args = getattr(annotation, "__args__", ())
+    return annotation is None or type(None) in args

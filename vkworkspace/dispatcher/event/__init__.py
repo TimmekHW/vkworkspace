@@ -1,4 +1,4 @@
-from .bases import UNHANDLED, CancelHandler, SkipHandler
+from .bases import UNHANDLED, CancelHandler, SkipHandler, skip
 from .handler import FilterObject, HandlerObject
 from .observer import EventObserver
 
@@ -9,4 +9,5 @@ __all__ = [
     "FilterObject",
     "HandlerObject",
     "SkipHandler",
+    "skip",
 ]

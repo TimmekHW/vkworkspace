@@ -29,10 +29,12 @@ A modern replacement for the official [mail-ru-im/bot-python](https://github.com
 - [Inline Keyboards](#inline-keyboards)
 - [FSM (Finite State Machine)](#fsm-finite-state-machine)
 - [Custom Middleware](#custom-middleware)
+- [Translations (i18n)](#translations-i18n)
 - [Message Methods](#message-methods)
 - [Bot API Methods](#bot-api-methods)
 - [Handler Dependency Injection](#handler-dependency-injection)
 - [Mini-Apps + Bots](#mini-apps--bots)
+- [BotServer and RedisListener](#botserver-and-redislistener)
 - [Versioning and compatibility](#versioning-and-compatibility)
 - [Testing](#testing)
 - [Examples](#examples)
@@ -100,6 +102,9 @@ VK Teams bots spend 99% of their time waiting for the network. Synchronous frame
 - **Flexible filtering** — `Command`, `StateFilter`, `ChatTypeFilter`, `CallbackData`, `Reply/Forward/File/Image/Video/Audio/Voice/Sticker/Mention/Sender/URL` filters, regex, magic filters
 - **Custom command prefixes** — `Command("start", prefix=("/", "!", ""))` for any prefix style
 - **FSM** — Finite State Machine with Memory and Redis storage backends
+- **Scenes** — a step of a dialog as a class with its own handlers, «back» and «exit», as `aiogram.fsm.scene`
+- **Class-based handlers** — `MessageHandler`, `CallbackQueryHandler`, `ErrorHandler`, as in aiogram
+- **Translations** — `I18n`, `gettext` / `lazy_gettext` and locale middlewares, as `aiogram.utils.i18n`
 - **Middleware** — inner/outer middleware pipeline for logging, auth, throttling
 - **Text formatting** — `md`, `html` helpers for MarkdownV2/HTML + `FormatBuilder` for offset/length + `split_text` for long messages
 - **Markdown from LLMs** — `from_markdown()` converts GFM to what your VK Teams server version renders (per-version dialect files), splits long answers without breaking markup
@@ -134,6 +139,12 @@ With Markdown conversion (`from_markdown`, for LLM answers):
 
 ```bash
 pip install "vkworkspace[markdown]"
+```
+
+With translations (`vkworkspace.utils.i18n`, installs Babel):
+
+```bash
+pip install "vkworkspace[i18n]"
 ```
 
 ## Quick Start
@@ -451,18 +462,21 @@ Output:
 ```python
 dp = Dispatcher(
     storage=MemoryStorage(),            # FSM storage (default: MemoryStorage)
-    fsm_strategy="user_in_chat",        # FSM key strategy
+    fsm_strategy="user_in_chat",        # Whose conversation: "user_in_chat", "chat", "global_user"
     handle_edited_as_message=False,     # Route edits to @router.message handlers
+    db=pool,                            # Application data: reaches handlers, filters, middlewares, hooks
 )
+dp["config"] = settings                 # the same
 
-# Lifecycle hooks
+# Lifecycle hooks get what they name: bot, bots, dispatcher, router, application data
 @dp.on_startup
-async def on_start():
-    print("Bot started!")
+async def on_start(bot: Bot, db: Database):
+    me = await bot.me()                 # the bot's profile, asked once
+    await db.connect()
 
 @dp.on_shutdown
-async def on_stop():
-    print("Bot stopped!")
+async def on_stop(db: Database):
+    await db.close()
 
 # Include routers
 dp.include_router(router)
@@ -471,14 +485,26 @@ dp.include_routers(admin_router, user_router)
 # Start polling (supports multiple bots)
 await dp.start_polling(bot)
 await dp.start_polling(bot1, bot2, skip_updates=True)
+dp.run_polling(bot)                     # from a plain script: runs the event loop itself
 ```
 
-Every update is handled in its own task, so a slow or stuck handler never delays polling or other chats. Updates of **one chat** are still handled one at a time, in arrival order — FSM steps and a button press after a message do not race. A handler running longer than 60 seconds stops holding back the next updates of its chat, so a handler that never returns does not silence the chat.
+Before polling, the dispatcher asks the server who the bot is: a token the server rejects three times in a row is an `InvalidToken` at start, not a bot that polls forever and never answers. An empty token, or one with a space or a newline, is an `InvalidToken` already in `Bot()`. `await dp.stop()` waits until everything has stopped: handlers finished, hooks run, bots closed.
+
+Every update is handled in its own task, so a slow or stuck handler never delays polling or other conversations. Updates of **one conversation** are handled one at a time, in arrival order: FSM steps and a button press after a message do not race. Whose conversation an update belongs to is set by `fsm_strategy` — the same key as its FSM state:
+
+| `fsm_strategy` | Conversation | Group chat |
+|---|---|---|
+| `"user_in_chat"` (default) | a user in a chat | members are handled at the same time, each with their own state |
+| `"chat"` | the whole chat | one update of the chat at a time, one state for everyone |
+| `"global_user"` | a user in all chats at once | members are handled at the same time |
+
+If the handlers of a group chat change state the chat shares (one ticket or one incident per chat) and the outcome depends on the order, use `Dispatcher(fsm_strategy="chat")`. In a private chat the chat and the user are the same, so the choice makes no difference. Updates without an author — members joined or left, chat info changed — belong to their chat.
+
+The next update of a conversation waits for the previous handler however long it runs: the order is never broken. While an update waits, a WARNING is logged every 60 seconds of that handler's run — whose conversation, which update is being handled and how many wait for it (`Dispatcher.SLOW_HANDLER_WARNING`, `None` = no warnings). Bot methods have deadlines of their own; an outside call that may hang needs a deadline from the handler — `async with asyncio.timeout(120):`, for instance.
 
 ```python
 await dp.start_polling(
     bot,
-    handle_as_tasks=True,          # default; False = handle inside the polling loop, one by one
     tasks_concurrency_limit=50,    # at most 50 handlers running per bot (default: no limit)
     tasks_shutdown_timeout=10,     # on stop, wait this long for running handlers (default 10s)
 )
@@ -513,17 +539,58 @@ router = Router(name="my_router")
 @router.changed_chat_info(...)    # Chat info changed
 @router.callback_query(...)       # Button clicked
 
-# Error handler — catches exceptions from any handler
-@router.error()
-async def on_error(event, error: Exception) -> None:
-    print(f"Error: {error}")
-
 # Sub-routers for modular code
 admin_router = Router(name="admin")
 user_router = Router(name="user")
 main_router = Router()
 main_router.include_routers(admin_router, user_router)
+
+# A filter for a whole router: when it fails, the router and its sub-routers skip the event
+admin_router.message.filter(SenderFilter(["boss@corp"]))
 ```
+
+A router tries its own handlers in registration order, then its sub-routers in include order; the first handler whose filters pass takes the event. `include_router` returns the included router and refuses to build a loop.
+
+### Class-based Handlers
+
+As `aiogram.handlers`: a class instead of a function, the event in `self.event`, the data in `self.data`.
+
+```python
+from vkworkspace.handlers import CallbackQueryHandler, MessageHandler, MessageHandlerCommandMixin
+
+@router.message(Command("order"))
+class Order(MessageHandlerCommandMixin, MessageHandler):
+    async def handle(self) -> None:
+        await self.event.answer(f"Order {self.command.args}")   # self.bot, self.chat, self.from_user
+
+@router.callback_query(F.callback_data == "save")
+class Save(CallbackQueryHandler):
+    async def handle(self) -> None:
+        await self.event.answer("Saved")
+```
+
+For errors — `ErrorHandler`: `self.exception`, `self.exception_name`, `self.exception_message`.
+
+### Error Handling
+
+An error handler gets an `ErrorEvent`: the exception, the raw update and the typed event (`Message`, `CallbackQuery`, …; `None` when the update could not be parsed), and by name the data of the update (`event_chat`, `event_from_user`, `state`, application data). Errors of handlers, filters, middlewares, the FSM storage and event parsing all reach it.
+
+```python
+from vkworkspace.filters import ExceptionMessageFilter, ExceptionTypeFilter
+from vkworkspace.types import ErrorEvent
+
+@router.error(ExceptionTypeFilter(VKTeamsNetworkError))
+async def on_network(event: ErrorEvent) -> None:
+    logger.warning("Network: %s", event)
+
+@router.error()
+async def on_error(event: ErrorEvent) -> None:
+    logger.error("Update %s failed", event.update.event_id, exc_info=event.exception)
+    if isinstance(event.event, Message):
+        await event.event.answer("Something went wrong, we are on it")
+```
+
+An error an error handler dealt with is not logged as an ERROR; an unhandled one is logged with its traceback. A 2.x handler whose first parameter is the exception (`error: Exception`, `exc`, `e`) still gets the exception, with a `DeprecationWarning`, until 4.0.
 
 ## Filters
 
@@ -540,6 +607,9 @@ from vkworkspace.filters import Command
 @router.message(Command("start", prefix="/"))           # Only /start
 @router.message(Command("menu", prefix=("/", "!", ""))) # /menu, !menu, menu
 
+# Only with arguments
+@router.message(Command("ban", magic=F.args))
+
 # Regex commands
 import re
 @router.message(Command(re.compile(r"cmd_\d+")))        # /cmd_1, /cmd_42, ...
@@ -554,9 +624,11 @@ async def ban_user(message: Message, command: CommandObject) -> None:
 `CommandObject` injected into handler:
 - `prefix` — matched prefix (`"/"`, `"!"`, etc.)
 - `command` — command name (`"ban"`)
-- `args` — arguments after command (`"user123"`)
+- `args` — arguments after command (`"user123"`; `""` when there are none)
 - `raw_text` — full message text
-- `match` — `re.Match` if regex pattern was used
+- `match` (also `regexp_match`) — `re.Match` if regex pattern was used
+
+The command is read from the text of a message or from the caption of a file sent with it: `/import` with a spreadsheet reaches a `Command("import")` handler. `prefix="/!"` is one two-character prefix; for "`/` or `!`" write `prefix=("/", "!")`.
 
 ### Magic Filter (F)
 
@@ -570,16 +642,30 @@ from vkworkspace import F
 @router.message(F.chat.type == "private")            # Private chat
 @router.message(F.chat.type.in_(["private", "group"]))
 @router.callback_query(F.callback_data == "confirm")
+
+# .as_() passes the value to the handler
+@router.message(F.text.regexp(r"order (\d+)").as_("order"))
+async def on_order(message: Message, order: re.Match[str]) -> None:
+    await message.answer(f"Order #{order.group(1)}")
+
+# A filter over the data: F.event is the event, the rest is data (application, state, …)
+@router.message(MagicData(F.event.from_user.user_id.in_(F.admins)))
 ```
+
+An error inside a magic filter — comparing a string with a number, say — reaches the error handlers instead of silently never matching.
 
 ### State Filter
 
 ```python
 from vkworkspace.filters.state import StateFilter
 
-@router.message(StateFilter(Form.name))     # Specific state
-@router.message(StateFilter("*"))           # Any state (non-None)
-@router.message(StateFilter(None))          # No state (default)
+@router.message(Form.name)                        # A state is a filter itself
+@router.message(Form)                             # Any state of a group, nested ones too
+@router.message(StateFilter(Form.name, Form.age)) # One of several
+@router.message(StateFilter(Form))                # Same as Form
+@router.message(StateFilter("*"))                 # Any state, none included (any_state)
+@router.message(StateFilter(None))                # No state (default_state)
+@router.message(~StateFilter(None))               # In some state
 ```
 
 ### Other Filters
@@ -638,24 +724,44 @@ async def on_urgent(message: Message, regexp_parts_match) -> None:
 async def on_url(message: Message, url: str) -> None:
     await message.answer(f"Found link: {url}")
 
-# Combine filters with &, |, ~
+# Combine filters with &, |, ~ — the values filters pass on (command, regexp_match) are kept
 @router.message(ChatTypeFilter("private") & Command("secret"))
 @router.message(SenderFilter("admin@corp") & ImageFilter())
+@router.message(Command("ban") | Command("kick"))
+async def moderate(message: Message, command: CommandObject) -> None: ...
+
+# and_f / or_f / invert_f — for anything, functions and F included
+@router.message(or_f(F.text == "yes", F.text == "ok"))
 ```
 
+`F.text & Command("x")` does not work: the magic filter on the left takes the `&`. Write `Command("x") & F.text`, or pass the filters as separate arguments — that is an "and" too.
+
 ### Custom Filters
+
+A filter is a function or a class that gets the event and the data it names. `True`/`False` — match or not; a `dict` — a match, and its values go to the handler. `None` and other false values mean no match.
 
 ```python
 from vkworkspace.filters.base import BaseFilter
 
 class IsAdmin(BaseFilter):
-    async def __call__(self, event, **kwargs) -> bool:
-        admins = await event.bot.get_chat_admins(event.chat.chat_id)
+    async def __call__(self, event, bot: Bot) -> bool:
+        admins = await bot.get_chat_admins(event.chat.chat_id)
         return any(a.user_id == event.from_user.user_id for a in admins)
 
 @router.message(IsAdmin())
 async def admin_only(message: Message) -> None:
     await message.answer("Admin panel")
+
+# A plain function is a filter too; data by parameter name
+@router.message(lambda message, admins: message.from_user.user_id in admins)
+```
+
+A filter function (`def`) runs in a worker thread, as a plain handler does, and blocking code in it does not stop the bot. Magic filters (`F...`) are cheap attribute checks and run on the event loop; move one that calls blocking code to a thread with `blocking`:
+
+```python
+from vkworkspace.filters import blocking
+
+@router.message(blocking(F.from_user.user_id.func(load_role_from_db) == "admin"))
 ```
 
 ## Text Formatting
@@ -736,6 +842,19 @@ content.as_html(), content.as_markdown(), content.as_plain()
 ```
 
 Available nodes: `Text`, `Bold`, `Italic`, `Underline`, `Strikethrough`, `Code`, `Pre`, `Link`, `Mention`, `Quote`, `OrderedList`, `UnorderedList`, `Raw`
+
+Layout, as in `aiogram.utils.formatting`: `as_list`, `as_marked_list`, `as_numbered_list`, `as_section`, `as_marked_section`, `as_numbered_section`, `as_key_value`, `as_line`:
+
+```python
+from vkworkspace.utils.text import Bold, as_key_value, as_list, as_marked_section, as_section
+
+content = as_list(
+    as_section(Bold("Summary:"), as_list(as_key_value("Correct", 4), as_key_value("Wrong", 1))),
+    as_marked_section(Bold("Answers:"), "Paris", "Madrid"),
+    sep="\n\n",
+)
+await message.answer(content)
+```
 
 Every node also has `as_plain()` (no markup, for `parse_mode=None`) and `split()` (see below).
 
@@ -843,13 +962,37 @@ builder = InlineKeyboardBuilder()
 builder.button(text="Yes", callback_data="confirm", style=ButtonStyle.PRIMARY)
 builder.button(text="No", callback_data="cancel", style=ButtonStyle.ATTENTION)
 builder.button(text="Maybe", callback_data="maybe")
-builder.adjust(2, 1)  # Row 1: 2 buttons, Row 2: 1 button
+builder.adjust(2, 1)  # Row 1: 2 buttons, then 1 per row
 
 await message.answer("Are you sure?", inline_keyboard_markup=builder.as_markup())
 
-# Copy & modify
+# An independent copy, and building from parts
 builder2 = builder.copy()
 builder2.button(text="Extra", callback_data="extra")
+builder2.attach(other_builder)
+```
+
+The layout is aiogram's: `button()` fills a row up to 8 buttons, `adjust(1, 2)` repeats the last size (`repeat=True` cycles), rows keep the order of the calls. `callback_data` also takes a `CallbackDataFactory` object and packs it. A keyboard the server cannot take is a `TypeError`, not a message sent without its buttons.
+
+### Button Presses
+
+`query.answer()` returns `True` or `False` and does not raise: on a server that answers every `answerCallbackQuery` with «Server error», the handler still does its work. The failure is logged — a WARNING the first time.
+
+So that no button is left spinning, register `CallbackAnswerMiddleware`: it answers a press after its handler (or before), even when the handler fails.
+
+```python
+from vkworkspace.utils import CallbackAnswer, CallbackAnswerMiddleware
+
+dp.callback_query.middleware(CallbackAnswerMiddleware())         # presses a handler took
+dp.callback_query.outer_middleware(CallbackAnswerMiddleware())   # every press
+
+@router.callback_query(F.callback_data == "save")
+async def save(query: CallbackQuery, callback_answer: CallbackAnswer) -> None:
+    await storage.save(...)
+    callback_answer.text = "Saved"
+
+@router.callback_query(F.callback_data == "report", flags={"callback_answer": {"pre": True}})
+async def report(query: CallbackQuery) -> None: ...   # answered at once, before the long work
 ```
 
 ## FSM (Finite State Machine)
@@ -868,32 +1011,37 @@ async def start(message: Message, state: FSMContext) -> None:
     await state.set_state(Form.name)
     await message.answer("What is your name?")
 
-@router.message(StateFilter(Form.name), F.text)
+@router.message(Form.name, F.text)               # a state is a filter itself
 async def process_name(message: Message, state: FSMContext) -> None:
     await state.update_data(name=message.text)
     await state.set_state(Form.age)
     await message.answer("How old are you?")
 
-@router.message(StateFilter(Form.age), F.text)
+@router.message(Form.age, F.text)
 async def process_age(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()
-    await message.answer(f"Name: {data['name']}, Age: {message.text}")
+    name = await state.get_value("name")
+    await message.answer(f"Name: {name}, Age: {message.text}")
     await state.clear()
 
 # Storage backends
 dp = Dispatcher(storage=MemoryStorage())          # In-memory (dev)
 
-from vkworkspace.fsm.storage.redis import RedisStorage
-dp = Dispatcher(storage=RedisStorage())           # Redis (prod)
+from vkworkspace.fsm.storage import RedisStorage
+dp = Dispatcher(storage=RedisStorage.from_url("redis://localhost:6379/0"))  # Redis (prod)
 ```
 
 FSMContext methods:
 - `await state.get_state()` — current state (or `None`)
 - `await state.set_state(Form.name)` — transition to state
 - `await state.get_data()` — get stored data dict
-- `await state.update_data(key=value)` — merge into data
+- `await state.get_value("name", default)` — one value
+- `await state.update_data(key=value)` / `update_data({"user-id": 42})` — merge into data
 - `await state.set_data({...})` — replace data entirely
 - `await state.clear()` — clear state and data
+
+Nested groups get the full name (`"Order.Delivery:address"`); a whole group is a filter and an `in` for all its states; `State("name")` keeps its name. The state of another user — for admin commands and schedules — is `dp.fsm_context(bot, chat_id, user_id)`: the same key its handlers see.
+
+Redis stores values as JSON: `datetime`, `Decimal` and `UUID` come back as strings, pydantic models as dicts (`json_dumps` / `json_loads` for a format of your own). `MemoryStorage` warns once about data Redis would refuse, so that it does not surface only in production. Redis keys hold the bot's id, not a piece of its token; `start_polling` moves the keys of 2.x by itself.
 
 ### FSM Session Timeout
 
@@ -906,11 +1054,76 @@ dp = Dispatcher(
 )
 ```
 
-If a user starts a form and doesn't finish within 5 minutes, the next message clears the state and goes through as a normal message — no more "Enter your age" after 3 days of silence.
+If a user starts a form and doesn't finish within 5 minutes, the next message clears the state and goes through as a normal message — no more "Enter your age" after 3 days of silence. The time of the last update lives in the storage itself, so the timeout survives a restart or a deploy. `expired_state` in the data of that message names the state that expired — tell the user the form expired:
+
+```python
+@router.message(Command("start"))
+async def start(message: Message, expired_state: str | None = None) -> None:
+    if expired_state:
+        await message.answer("Your last request was not finished and has expired — let's start over.")
+```
 
 Disabled by default (`session_timeout=None`).
 
+### Scenes
+
+A scene is a step of a dialog as a class: its own state, its own handlers and actions on enter and exit. Ported from `aiogram.fsm.scene` with the same API:
+
+```python
+from vkworkspace.fsm.scene import After, Scene, SceneRegistry, ScenesManager, on
+
+QUESTIONS = ["Capital of France?", "Capital of Spain?"]
+
+class Quiz(Scene, state="quiz"):
+    @on.message.enter()                           # entering the scene
+    async def on_enter(self, message: Message, state: FSMContext, step: int = 0) -> None:
+        if step >= len(QUESTIONS):
+            return await self.wizard.exit()
+        await state.update_data(step=step)
+        await message.answer(QUESTIONS[step])
+
+    @on.message.exit()                            # leaving the scene
+    async def on_exit(self, message: Message, state: FSMContext) -> None:
+        await message.answer(f"Answers: {await state.get_value('answers', {})}")
+        await state.set_data({})
+
+    @on.message(F.text == "back")
+    async def back(self, message: Message, state: FSMContext) -> None:
+        step = await state.get_value("step", 0)
+        await (self.wizard.back(step=step - 1) if step else self.wizard.exit())
+
+    cancel = on.message(F.text == "exit", after=After.exit())
+
+    @on.message(F.text)
+    async def answer(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        answers = {**data.get("answers", {}), str(data["step"]): message.text}
+        await state.update_data(answers=answers)
+        await self.wizard.retake(step=data["step"] + 1)
+
+dp = Dispatcher()
+dp.message.register(Quiz.as_handler(), Command("quiz"))    # enter by a command
+
+@dp.message(Command("start"))
+async def start(message: Message, scenes: ScenesManager) -> None:
+    await scenes.close()                          # leave the active scene
+
+SceneRegistry(dp).add(Quiz)
+```
+
+- The handlers of a scene work only while the conversation is in its state; button presses in any state with `callback_query_without_state=True`.
+- `self.wizard`: `goto(Other)`, `back()`, `exit()`, `retake()`, the data of the state. `scenes` (`ScenesManager`) in any handler: `enter(Scene)`, `close()`.
+- Settings are class keywords: `Scene, state="quiz", reset_data_on_enter=True, reset_history_on_enter=True`. A subclass inherits the settings and the handlers of its base scene.
+- The history for `back()` is kept in the same storage under the destiny `"scenes_history"`; an expired session (`session_timeout`) clears it too.
+
 ## Custom Middleware
+
+A middleware wraps the handling of an event. As in aiogram, there are two kinds:
+
+- `outer_middleware` — before the filters, for every event that reaches the router: log context, access control, diagnostics;
+- `middleware` (inner) — around the handler whose filters passed; it sees the handler in `data["handler"]` and its flags.
+
+One middleware for every event type: `dp.update.outer_middleware(...)` — it sees each update with `event_chat`, `event_from_user` and `state` already set.
 
 ```python
 from vkworkspace import BaseMiddleware
@@ -937,11 +1150,64 @@ class ThrottleMiddleware(BaseMiddleware):
         self.last[uid] = now
         return await handler(event, data)
 
-# Register on specific event observer
-router.message.middleware.register(LoggingMiddleware())
-router.message.middleware.register(ThrottleMiddleware(delay=0.5))
-router.callback_query.middleware.register(LoggingMiddleware())
+# Registration
+dp.update.outer_middleware(LoggingMiddleware())             # every update
+router.message.outer_middleware(ThrottleMiddleware(0.5))    # every message of the router
+router.message.middleware(TimingMiddleware())               # around the handler that took it
+
+# A middleware function, as a decorator
+@router.message.middleware()
+async def timing(handler, event, data):
+    started = time.monotonic()
+    try:
+        return await handler(event, data)
+    finally:
+        logger.info("%s: %.0f ms", data["handler"].callback.__name__, (time.monotonic() - started) * 1000)
 ```
+
+Flags are handler settings for middlewares: `flags={"rate": 5}` at registration or `@flags.rate(5)`; read them with `get_flag(data, "rate")`. The keys of `data` are typed in `MiddlewareData` (a TypedDict).
+
+«Typing…» while every message handler runs — `ChatActionMiddleware`, as in aiogram; the flag `chat_action` sets the action:
+
+```python
+from vkworkspace.utils import ChatActionMiddleware
+
+dp.message.middleware(ChatActionMiddleware())
+
+@router.message(Command("search"), flags={"chat_action": "looking"})      # «looking»
+@router.message(Command("report"), flags={"chat_action": {"initial_sleep": 1}})  # no flicker on quick answers
+@router.message(Command("ping"), flags={"chat_action": False})            # no indicator
+```
+
+## Translations (i18n)
+
+As `aiogram.utils.i18n`: gettext catalogs, a locale per update, `_()` and the lazy `__()` for texts defined at import time. Install the extra `vkworkspace[i18n]` (Babel).
+
+```python
+from vkworkspace.utils.i18n import FSMI18nMiddleware, I18n
+from vkworkspace.utils.i18n import gettext as _
+from vkworkspace.utils.i18n import lazy_gettext as __
+
+i18n = I18n(path="locales", default_locale="en", domain="messages")
+FSMI18nMiddleware(i18n).setup(dp)
+
+@router.message(F.text == __("Menu"))
+async def menu(message: Message) -> None:
+    await message.answer(_("Choose a section"))
+
+@router.callback_query(F.callback_data.startswith("lang:"))
+async def choose(query: CallbackQuery, state: FSMContext, i18n_middleware: FSMI18nMiddleware) -> None:
+    await i18n_middleware.set_locale(state, query.callback_data.removeprefix("lang:"))
+    await query.message.answer(_("Language saved"))
+```
+
+```bash
+pybabel extract -k _:1,1t -k _:1,2 -k __ -o locales/messages.pot .
+pybabel init -i locales/messages.pot -d locales -D messages -l ru
+pybabel compile -d locales -D messages
+```
+
+VK Teams does not send the language of a user, so there is no `SimpleI18nMiddleware` of aiogram: the locale is the user's choice (`FSMI18nMiddleware`), one for everybody (`ConstI18nMiddleware`) or your own `get_locale` in a subclass of `I18nMiddleware`. `FSMI18nMiddleware` keeps the locale apart from the data of a form (destiny `"locale"`): `state.clear()` and an expired session do not reset it.
 
 ## Message Methods
 
@@ -1052,10 +1318,14 @@ Handlers receive only the parameters they declare. The framework inspects the si
 async def full_handler(
     message: Message,              # The message object
     bot: Bot,                      # Bot instance
-    state: FSMContext,             # FSM context (if storage configured)
+    state: FSMContext,             # FSM context
+    raw_state: str | None,         # The current state as a string (also current_state)
     command: CommandObject,        # Parsed command (from Command filter)
-    raw_event: dict,               # Raw VK Teams event dict
-    event_type: str,               # "message", "callback_query", etc.
+    event_chat: Chat,              # Chat of the event
+    event_from_user: Contact,      # Author of the event
+    event_update: Update,          # The raw VK Teams event (also raw_event)
+    dispatcher: Dispatcher,        # The dispatcher
+    db: Database,                  # Application data: Dispatcher(db=...)
 ) -> None:
     ...
 
@@ -1063,6 +1333,15 @@ async def full_handler(
 @router.message(F.text)
 async def simple(message: Message) -> None:
     await message.answer(message.text)
+```
+
+A handler may also be a plain function (`def`). It then runs in a worker thread (`asyncio.to_thread`), and blocking code in it — `requests`, file work, computation — does not stop the bot. Filter functions and `on_startup` / `on_shutdown` hooks declared with `def` run the same way. Bot methods are coroutines, and such a handler cannot await them. To answer, return the coroutine, and the library awaits it:
+
+```python
+@router.message(Command("report"))
+def report(message: Message):
+    text = build_report_synchronously()            # blocking code
+    return message.answer(text)
 ```
 
 ## Mini-Apps + Bots
@@ -1134,6 +1413,22 @@ python tests/test_bot_live.py
 
 The live test sends real messages, tests all endpoints, and cleans up after itself. Methods unsupported on your installation (e.g. threads) are automatically skipped.
 
+## BotServer and RedisListener
+
+`BotServer` is an HTTP API through which other systems (Zabbix, Grafana, PHP) make the bot act; `RedisListener` handles tasks from Redis Streams. Both can also poll VK Teams (`include_router`).
+
+```python
+server = BotServer(token="TOKEN", api_url="...", host="0.0.0.0", api_key=os.environ["BOT_API_KEY"])
+
+listener = RedisListener("redis://localhost:6379", bot=bot, max_retries=3)
+```
+
+- `BotServer` listens on `127.0.0.1` by default. On another address it refuses to start without `api_key`: whoever reaches the port could write as the bot. Where the network itself keeps strangers out — `allow_unauthenticated=True`.
+- Limits: a body of at most `max_body` (1 MiB, else 413), a request within `read_timeout` (10 s, else 408), at most `max_connections` at once (100, else 503).
+- `GET /health` answers 503 once VK Teams polling has had no events for 60 seconds, so a container health check sees a dead poller.
+- `BotServer(dispatcher=dp)` — with a dispatcher of your own: strategy, storage, application data.
+- `RedisListener`: `max_retries` counts every attempt, the first one included; a message that does not fit the model goes to `<stream>:dead` at once; messages a dead worker of the group left are taken over; the consumer name defaults to `<hostname>-<pid>`. It stops within seconds.
+
 ## Examples
 
 **[Full examples guide](https://github.com/TimmekHW/vkworkspace/blob/main/examples/README.md)**
@@ -1169,9 +1464,10 @@ vkworkspace/
 ├── enums/           # EventType, ChatType, ParseMode, ButtonStyle, ...
 ├── dispatcher/      # Dispatcher, Router, EventObserver, Middleware pipeline
 ├── filters/         # Command, StateFilter, CallbackData, ChatType, Regexp
-├── fsm/             # StatesGroup, State, FSMContext, Memory/Redis storage
+├── fsm/             # StatesGroup, State, FSMContext, scenes (scene.py), Memory/Redis storage
+├── handlers/        # Class-based handlers: MessageHandler, CallbackQueryHandler, ErrorHandler
 ├── formatting/      # from_markdown, per-server-version dialects (dialects/*.toml)
-└── utils/           # InlineKeyboardBuilder, magic filter (F), text formatting (md, html, split_text)
+└── utils/           # InlineKeyboardBuilder, magic filter (F), text formatting (md, html, split_text), i18n
 ```
 
 ## Requirements

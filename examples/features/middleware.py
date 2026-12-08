@@ -1,6 +1,12 @@
 """
 Middleware bot — demonstrates custom middleware for logging and access control.
 
+- ``outer_middleware`` runs for every event that reaches the router, before
+  the filters — access control, log context.
+- ``middleware`` (inner) runs around the handler whose filters passed — timing,
+  throttling by handler flags.
+- ``dp.update.outer_middleware`` covers every event type at once.
+
 Usage:
     python examples/features/middleware.py
 """
@@ -72,8 +78,10 @@ async def main() -> None:
     )
     dp = Dispatcher()
 
-    # Register middleware on the router's message observer
-    router.message.middleware.register(LoggingMiddleware())
+    # Around the handler that matched (sees data["handler"] and its flags)
+    router.message.middleware(LoggingMiddleware())
+    # Before the filters, for every message that reaches the router
+    router.message.outer_middleware(AdminOnlyMiddleware(["admin@company.ru"]))
 
     dp.include_router(router)
 

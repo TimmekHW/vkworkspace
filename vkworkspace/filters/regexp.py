@@ -25,7 +25,7 @@ class RegexpFilter(BaseFilter):
             self.pattern = pattern
 
     async def __call__(self, event: Any, **kwargs: Any) -> bool | dict[str, Any]:
-        text = getattr(event, "text", None)
+        text = getattr(event, "content", None) or getattr(event, "text", None)
         if not text:
             return False
 

@@ -20,8 +20,8 @@ class NewChatMembersEvent(VKTeamsObject):
     added_by: Contact | None = Field(default=None, alias="addedBy")
 
     async def is_bot_joined(self, bot: Bot) -> bool:
-        """Check if the bot itself is among the new members."""
-        me = await bot.get_me()
+        """Check if the bot itself is among the new members (its profile is asked once)."""
+        me = await bot.me()
         return any(m.user_id == me.user_id for m in self.new_members)
 
 
@@ -32,8 +32,8 @@ class LeftChatMembersEvent(VKTeamsObject):
     left_members: list[Contact] = Field(default_factory=list, alias="leftMembers")
 
     async def is_bot_left(self, bot: Bot) -> bool:
-        """Check if the bot itself is among the members who left."""
-        me = await bot.get_me()
+        """Check if the bot itself is among the members who left (its profile is asked once)."""
+        me = await bot.me()
         return any(m.user_id == me.user_id for m in self.left_members)
 
 

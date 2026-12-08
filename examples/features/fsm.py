@@ -31,24 +31,25 @@ async def cmd_register(message: Message, state: FSMContext) -> None:
     await message.answer("Let's register! What is your name?")
 
 
-@router.message(Command("cancel"))
+@router.message(Command("cancel"), StateFilter(RegistrationForm))  # any step of the form
 async def cmd_cancel(message: Message, state: FSMContext) -> None:
-    current = await state.get_state()
-    if current is None:
-        await message.answer("Nothing to cancel.")
-        return
     await state.clear()
     await message.answer("Registration cancelled.")
 
 
-@router.message(StateFilter(RegistrationForm.waiting_name), F.text)
+@router.message(Command("cancel"))
+async def nothing_to_cancel(message: Message) -> None:
+    await message.answer("Nothing to cancel.")
+
+
+@router.message(RegistrationForm.waiting_name, F.text)
 async def process_name(message: Message, state: FSMContext) -> None:
     await state.update_data(name=message.text)
     await state.set_state(RegistrationForm.waiting_age)
     await message.answer(f"Nice to meet you, {message.text}! How old are you?")
 
 
-@router.message(StateFilter(RegistrationForm.waiting_age), F.text)
+@router.message(RegistrationForm.waiting_age, F.text)
 async def process_age(message: Message, state: FSMContext) -> None:
     assert message.text is not None  # guaranteed by F.text filter
     if not message.text.isdigit():

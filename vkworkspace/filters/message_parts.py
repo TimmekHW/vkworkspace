@@ -169,7 +169,7 @@ class URLFilter(BaseFilter):
     """Match messages whose ``text`` contains an HTTP(S) URL."""
 
     async def __call__(self, event: Any, **kwargs: Any) -> bool | dict[str, Any]:
-        text = getattr(event, "text", "") or ""
+        text = getattr(event, "content", None) or getattr(event, "text", "") or ""
         if not text:
             return False
         match = _URL_RE.search(text[:_MAX_REGEX_TEXT])

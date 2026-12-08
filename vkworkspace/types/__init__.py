@@ -6,6 +6,7 @@ from .chat_member_event import (
     LeftChatMembersEvent,
     NewChatMembersEvent,
 )
+from .error_event import ErrorEvent
 from .event import Update
 from .file import File
 from .input_file import InputFile
@@ -36,6 +37,7 @@ __all__ = [
     "ChatInfo",
     "ChatMember",
     "Contact",
+    "ErrorEvent",
     "File",
     "FilePayload",
     "FormatSpan",

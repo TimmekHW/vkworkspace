@@ -27,6 +27,7 @@ from vkworkspace.client.ssl_utils import (
 from vkworkspace.enums import ParseMode
 from vkworkspace.exceptions import (
     FileDownloadError,
+    InvalidToken,
     SSLVerificationError,
     VKTeamsAPIError,
     VKTeamsHTTPError,
@@ -43,6 +44,7 @@ from vkworkspace.types.thread import Thread, ThreadSubscribers
 from vkworkspace.types.user import BotInfo, ChatMember, User, UserInfo
 from vkworkspace.utils.text import _mode as _text_mode
 from vkworkspace.utils.text import _Node
+from vkworkspace.utils.token import bot_id_from_token, hide_token
 
 logger = logging.getLogger(__name__)
 
@@ -159,21 +161,13 @@ def _response_details(response: httpx2.Response, seconds: float, secret: str) ->
     return text.replace(secret, "***") if secret else text
 
 
-_TOKEN_IN_URL = re.compile(r"([?&]token=)[^&#\s\"']*")
-
-
-def _hide_token(text: str) -> str:
-    """*text* with every ``token=…`` query parameter replaced by ``token=***``."""
-    return _TOKEN_IN_URL.sub(r"\1***", text)
-
-
 class _HideTokenInURLs(logging.Filter):
     """Masks ``token=`` in the request lines httpx2 logs: file download URLs carry it."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple) and any("token=" in str(a) for a in record.args):
             record.args = tuple(
-                _hide_token(str(a)) if "token=" in str(a) else a for a in record.args
+                hide_token(str(a)) if "token=" in str(a) else a for a in record.args
             )
         return True
 
@@ -181,6 +175,26 @@ class _HideTokenInURLs(logging.Filter):
 _httpx2_logger = logging.getLogger("httpx2")
 if not any(isinstance(f, _HideTokenInURLs) for f in _httpx2_logger.filters):
     _httpx2_logger.addFilter(_HideTokenInURLs())
+
+
+def _row(row: Any) -> list[Any]:
+    if isinstance(row, list | tuple):
+        return list(row)
+    msg = f"A keyboard is a list of rows, and a row a list of buttons; got a row {row!r}"
+    raise TypeError(msg)
+
+
+def _button_dict(button: Any) -> dict[str, Any]:
+    if isinstance(button, dict):
+        return button
+    if hasattr(button, "to_dict"):
+        result: dict[str, Any] = button.to_dict()
+        return result
+    if hasattr(button, "model_dump"):
+        dumped: dict[str, Any] = button.model_dump(by_alias=True, exclude_none=True)
+        return dumped
+    msg = f"A keyboard button is an InlineKeyboardButton, a Button or a dict, not {button!r}"
+    raise TypeError(msg)
 
 
 class _ClientState:
@@ -449,6 +463,12 @@ class Bot:
                 repeated after an unknown outcome. ``False`` (default) = a
                 message is never sent twice by the library, and may be lost.
         """
+        if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+            msg = (
+                "The bot token is empty or contains whitespace. A newline at the end of a "
+                "file or an environment variable is the usual cause."
+            )
+            raise InvalidToken(msg)
         self.token = token
         self.api_url = api_url.rstrip("/")
         self.timeout = timeout
@@ -471,6 +491,7 @@ class Bot:
         self._clients: dict[httpx2.AsyncClient, _ClientState] = {}
         self._last_event_id: int = 0
         self._user_cache: dict[str, UserInfo] = {}
+        self._me: BotInfo | None = None
 
     # Seconds on top of the read budget after which a call is abandoned no
     # matter what the transport is doing: pool wait + connect + slack.
@@ -596,8 +617,18 @@ class Bot:
 
     # ── internal helpers ──────────────────────────────────────────────
 
+    @property
+    def id(self) -> str:
+        """The bot's user id, read from its token without a request.
+
+        A token of an unexpected shape gives a hash of it instead: an id that
+        never contains the secret.
+        """
+        return bot_id_from_token(self.token)
+
     def _params(self, **kwargs: Any) -> dict[str, Any]:
-        params: dict[str, Any] = {"token": self.token}
+        """Form fields of a call; the token is added when the request is sent."""
+        params: dict[str, Any] = {}
         for key, value in kwargs.items():
             if value is None:
                 continue
@@ -635,7 +666,7 @@ class Bot:
                 finally:
                     metrics.observe(endpoint, time.monotonic() - started)
 
-        ``params`` holds the bot token under ``"token"``.
+        ``params`` does not hold the bot token: it is added when the request is sent.
         """
         self.request_middlewares.append(middleware)
         return middleware
@@ -768,7 +799,7 @@ class Bot:
                     endpoint,
                     max_attempts,
                     exc.message,
-                    {k: v for k, v in (params or {}).items() if k != "token"},
+                    params or {},
                 )
             raise exc
         return delay
@@ -834,6 +865,7 @@ class Bot:
         the call. The call, with its retries, has a deadline of its own: the
         read budget plus :attr:`DEADLINE_MARGIN`.
         """
+        params = {"token": self.token, **(params or {})}
         if give_up_at is None:
             return await session.post(url, data=params, files=files)
 
@@ -939,16 +971,27 @@ class Bot:
 
     @staticmethod
     def _keyboard_json(keyboard: Any) -> str | None:
+        """A keyboard as the server takes it: a builder, rows of buttons, or JSON text.
+
+        Raises:
+            TypeError: A keyboard of another kind: it is not dropped silently.
+        """
         if keyboard is None:
             return None
         if isinstance(keyboard, str):
             return keyboard
-        if isinstance(keyboard, list):
-            return json.dumps(keyboard, ensure_ascii=False)
         if hasattr(keyboard, "as_json"):
             result: str = keyboard.as_json()
             return result
-        return None
+        if isinstance(keyboard, list | tuple):
+            return json.dumps(
+                [[_button_dict(b) for b in _row(row)] for row in keyboard], ensure_ascii=False
+            )
+        msg = (
+            "inline_keyboard_markup takes an InlineKeyboardBuilder, rows of buttons "
+            f"(lists of InlineKeyboardButton or dicts) or JSON text, not {type(keyboard).__name__}"
+        )
+        raise TypeError(msg)
 
     @staticmethod
     def _parent_topic_json(parent_topic: ParentMessage | dict[str, Any] | None) -> str | None:
@@ -978,7 +1021,8 @@ class Bot:
         if hasattr(format_, "to_json"):
             result: str = format_.to_json()
             return result
-        return None
+        msg = f"format_ takes a FormatBuilder, a dict or JSON text, not {type(format_).__name__}"
+        raise TypeError(msg)
 
     @staticmethod
     def _msg_ids(value: str | list[str] | None) -> str | None:
@@ -1023,7 +1067,14 @@ class Bot:
     async def get_me(self) -> BotInfo:
         """Get bot's own info. ``self/get``"""
         data = await self._request("self/get", self._params())
-        return BotInfo.model_validate(data)
+        self._me = BotInfo.model_validate(data)
+        return self._me
+
+    async def me(self) -> BotInfo:
+        """The bot's own profile, asked once: later calls return it without a request."""
+        if self._me is None:
+            return await self.get_me()
+        return self._me
 
     # ── Events / Polling ──────────────────────────────────────────────
 
@@ -1896,7 +1947,7 @@ class Bot:
             target = f"{url}{sep}token={self.token}"
 
         name = filename or _filename_from_url(url) or "file"
-        shown = _hide_token(target)
+        shown = hide_token(target)
         max_attempts = (self.retry_on_5xx or 0) + 1
         last_exc: Exception | None = None
 
@@ -1967,13 +2018,20 @@ class Bot:
             return dest
 
         # Disk I/O runs in a worker thread: a slow disk must not stall other chats.
+        # The file is written next to its place and moved there when complete, so a
+        # failed download leaves neither a partial file nor a truncated older one.
         dest = await asyncio.to_thread(prepare)
-        fp = await asyncio.to_thread(dest.open, "wb")
+        part = dest.with_name(dest.name + ".part")
+        fp = await asyncio.to_thread(part.open, "wb")
         try:
             async for chunk in resp.aiter_bytes(chunk_size):
                 await asyncio.to_thread(fp.write, chunk)
-        finally:
+        except BaseException:
             await asyncio.to_thread(fp.close)
+            await asyncio.to_thread(part.unlink, missing_ok=True)
+            raise
+        await asyncio.to_thread(fp.close)
+        await asyncio.to_thread(part.replace, dest)
         return dest
 
     # ── Threads ───────────────────────────────────────────────────────

@@ -1,7 +1,11 @@
+from ._blocking import blocking
 from .base import BaseFilter
 from .callback_data import CallbackData, CallbackDataFactory
 from .chat_type import ChatTypeFilter
 from .command import Command, CommandObject
+from .exception import ExceptionMessageFilter, ExceptionTypeFilter
+from .logic import and_f, invert_f, or_f
+from .magic_data import MagicData
 from .message_parts import (
     AudioFilter,
     CallbackDataRegexpFilter,
@@ -29,9 +33,12 @@ __all__ = [
     "ChatTypeFilter",
     "Command",
     "CommandObject",
+    "ExceptionMessageFilter",
+    "ExceptionTypeFilter",
     "FileFilter",
     "ForwardFilter",
     "ImageFilter",
+    "MagicData",
     "MentionFilter",
     "RegexpFilter",
     "RegexpPartsFilter",
@@ -42,4 +49,8 @@ __all__ = [
     "URLFilter",
     "VideoFilter",
     "VoiceFilter",
+    "and_f",
+    "blocking",
+    "invert_f",
+    "or_f",
 ]

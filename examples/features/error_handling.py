@@ -1,17 +1,17 @@
 """
-Error handling bot — demonstrates @router.error(), lifecycle hooks,
-and handle_edited_as_message.
+Error handling bot — demonstrates @router.error() with ErrorEvent, exception
+filters, lifecycle hooks that take the bot, and handle_edited_as_message.
 
 Usage:
     python examples/features/error_handling.py
 """
 
-import asyncio
 import logging
 
 from vkworkspace import Bot, Dispatcher, F, Router
-from vkworkspace.filters import Command
-from vkworkspace.types import Message
+from vkworkspace.exceptions import VKTeamsNetworkError
+from vkworkspace.filters import Command, ExceptionTypeFilter
+from vkworkspace.types import ErrorEvent, Message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 
@@ -38,39 +38,34 @@ async def echo(message: Message) -> None:
     await message.answer(f"Echo: {message.text}")
 
 
-# Error handler — catches exceptions from any handler in this router
+# The server was unreachable: the library already retried, tell the user plainly
+@router.error(ExceptionTypeFilter(VKTeamsNetworkError))
+async def on_network_error(event: ErrorEvent) -> None:
+    logging.warning("Network trouble: %s", event)
+
+
+# Every other error — from a handler, a filter, a middleware, the FSM storage
 @router.error()
-async def on_error(event, error: Exception) -> None:
-    logging.error("Handler raised %s: %s", type(error).__name__, error)
-    if hasattr(event, "answer"):
-        await event.answer(f"Something went wrong: {error}")
+async def on_error(event: ErrorEvent) -> None:
+    logging.error("Update %s failed", event.update.event_id, exc_info=event.exception)
+    if isinstance(event.event, Message):
+        await event.event.answer("Something went wrong, the team has been told.")
 
 
-async def main() -> None:
-    bot = Bot(
-        token="YOUR_BOT_TOKEN",
-        api_url="https://myteam.mail.ru/bot/v1",
-    )
+dp = Dispatcher(handle_edited_as_message=True)  # Edited messages go to @router.message
+dp.include_router(router)
 
-    dp = Dispatcher(
-        handle_edited_as_message=True,  # Edited messages go to @router.message
-    )
 
-    # Lifecycle hooks
-    @dp.on_startup
-    async def on_startup():
-        me = await bot.get_me()
-        logging.info("Bot '%s' started", me.nick if hasattr(me, "nick") else "?")
+@dp.on_startup
+async def on_startup(bot: Bot) -> None:
+    me = await bot.me()
+    logging.info("Bot '%s' started", me.nick or me.user_id)
 
-    @dp.on_shutdown
-    async def on_shutdown():
-        logging.info("Bot stopped, cleaning up...")
 
-    dp.include_router(router)
-
-    logging.info("Starting error handling bot...")
-    await dp.start_polling(bot)
+@dp.on_shutdown
+async def on_shutdown() -> None:
+    logging.info("Bot stopped, cleaning up...")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    dp.run_polling(Bot(token="YOUR_BOT_TOKEN", api_url="https://myteam.mail.ru/bot/v1"))

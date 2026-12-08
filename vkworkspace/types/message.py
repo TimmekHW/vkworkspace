@@ -780,13 +780,18 @@ class Message(VKTeamsObject):
         self,
         action: ChatAction | str | None = None,
         interval: float = 3.0,
+        initial_sleep: float = 0.0,
     ) -> ChatActionSender:
         """Async context manager that sends "typing..." while the block runs.
+
+        A failed send of the indicator is logged and does not reach the block.
 
         Args:
             action: Action to send. Defaults to ``ChatAction.TYPING``.
                 Pass ``ChatAction.LOOKING`` for "looking" indicator.
             interval: Resend interval in seconds (default 3.0).
+            initial_sleep: Seconds before the first indicator: a block that
+                ends sooner shows none (default 0).
 
         Returns:
             ``ChatActionSender`` — use with ``async with``.
@@ -807,6 +812,7 @@ class Message(VKTeamsObject):
             chat_id=self.chat.chat_id,
             action=action or ChatActionEnum.TYPING,
             interval=interval,
+            initial_sleep=initial_sleep,
         )
 
     async def answer_file(

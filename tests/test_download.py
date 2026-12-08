@@ -105,6 +105,25 @@ async def test_save_to_directory_uses_server_filename(tmp_path: Path):
     assert path.read_bytes() == PAYLOAD
 
 
+async def test_a_failed_download_leaves_no_partial_file_and_keeps_the_old_one(tmp_path: Path):
+    class Broken(httpx2.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            yield b"first chunk"
+            raise httpx2.ReadError("connection dropped")
+
+    def handler(req: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, stream=Broken())
+
+    dest = tmp_path / "report.pdf"
+    dest.write_bytes(b"yesterday's report")
+    bot = _bot(handler)
+    with pytest.raises(FileDownloadError, match="connection dropped"):
+        await bot.download_file_by_url(FILE_URL, dest)
+    await bot.close()
+    assert dest.read_bytes() == b"yesterday's report"
+    assert not dest.with_name("report.pdf.part").exists()
+
+
 async def test_save_to_exact_path(tmp_path: Path):
     dest = tmp_path / "sub" / "out.bin"
 

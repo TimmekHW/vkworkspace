@@ -1,4 +1,4 @@
-"""Tests for FSM session timeout in FSMContextMiddleware."""
+"""FSM session timeout: the time of the last update lives in the storage, next to the state."""
 
 from __future__ import annotations
 
@@ -7,10 +7,15 @@ from typing import Any
 
 import pytest
 
-from vkworkspace.dispatcher.middlewares.fsm_context import FSMContextMiddleware
+from vkworkspace import Dispatcher
+from vkworkspace.dispatcher.middlewares.fsm_context import SESSION_DESTINY, FSMContextMiddleware
 from vkworkspace.fsm.state import State, StatesGroup
 from vkworkspace.fsm.storage.base import StorageKey
 from vkworkspace.fsm.storage.memory import MemoryStorage
+from vkworkspace.types.event import Update
+from vkworkspace.types.message import Message
+
+pytestmark = pytest.mark.asyncio
 
 
 class Form(StatesGroup):
@@ -18,140 +23,130 @@ class Form(StatesGroup):
     age = State()
 
 
-class _FakeChat:
-    def __init__(self, chat_id: str) -> None:
-        self.chat_id = chat_id
+class _Bot:
+    token = "001.0123456789.0123456789:1000000001"
 
 
-class _FakeUser:
-    def __init__(self, user_id: str) -> None:
-        self.user_id = user_id
+def _update(text: str = "hi") -> Update:
+    return Update.model_validate(
+        {
+            "eventId": 1,
+            "type": "newMessage",
+            "payload": {
+                "msgId": "1",
+                "chat": {"chatId": "chat-1", "type": "group"},
+                "from": {"userId": "user-1", "firstName": "U"},
+                "text": text,
+                "timestamp": 1,
+            },
+        }
+    )
 
 
-class _FakeBot:
-    token = "test-token-12345"
+KEY = StorageKey(bot_id="1000000001", chat_id="chat-1", user_id="user-1")
+SESSION = StorageKey(
+    bot_id="1000000001", chat_id="chat-1", user_id="user-1", destiny=SESSION_DESTINY
+)
 
 
-class _FakeEvent:
-    def __init__(self) -> None:
-        self.chat = _FakeChat("chat-1")
-        self.from_user = _FakeUser("user-1")
+async def _run(mw: FSMContextMiddleware, handler: Any = None) -> dict[str, Any]:
+    seen: dict[str, Any] = {}
+
+    async def call(event: Any, data: dict[str, Any]) -> None:
+        seen.update(data)
+        if handler is not None:
+            await handler(data)
+
+    await mw(call, _update(), {"bot": _Bot()})
+    return seen
 
 
-def _make_data() -> dict[str, Any]:
-    return {"bot": _FakeBot()}
+async def test_the_key_is_the_conversation_and_names_no_token() -> None:
+    mw = FSMContextMiddleware(storage=MemoryStorage())
+    assert mw.resolve_key(_Bot(), _update()) == KEY
 
 
-@pytest.mark.asyncio
 async def test_no_timeout_by_default() -> None:
-    """Without session_timeout the state persists indefinitely."""
     storage = MemoryStorage()
-    mw = FSMContextMiddleware(storage=storage)
-    event = _FakeEvent()
-
-    key = StorageKey(bot_id="test-token-12345", chat_id="chat-1", user_id="user-1")
-    await storage.set_state(key=key, state=Form.name.state)
-
-    captured: dict[str, Any] = {}
-
-    async def handler(ev: Any, data: dict[str, Any]) -> None:
-        captured["current_state"] = data["current_state"]
-
-    await mw(handler, event, _make_data())
-    assert captured["current_state"] == Form.name.state
+    await storage.set_state(KEY, Form.name.state)
+    seen = await _run(FSMContextMiddleware(storage=storage))
+    assert seen["current_state"] == seen["raw_state"] == Form.name.state
+    assert seen["fsm_storage"] is storage
+    assert await storage.get_data(SESSION) == {}
 
 
-@pytest.mark.asyncio
-async def test_timeout_clears_expired_session() -> None:
-    """Expired FSM session is cleared before handler runs."""
+async def test_an_expired_session_is_cleared_and_named() -> None:
     storage = MemoryStorage()
     mw = FSMContextMiddleware(storage=storage, session_timeout=5.0)
-    event = _FakeEvent()
+    await storage.set_state(KEY, Form.name.state)
+    await storage.set_data(KEY, {"name": "Ann"})
+    await storage.set_data(SESSION, {"at": time.time() - 10})
 
-    key = StorageKey(bot_id="test-token-12345", chat_id="chat-1", user_id="user-1")
-    await storage.set_state(key=key, state=Form.name.state)
-
-    # Simulate: first interaction stamps the time
-    captured: dict[str, Any] = {}
-
-    async def handler(ev: Any, data: dict[str, Any]) -> None:
-        captured["current_state"] = data["current_state"]
-
-    await mw(handler, event, _make_data())
-    assert captured["current_state"] == Form.name.state  # first time — no timestamp yet
-
-    # Now the state exists and timestamp is stamped (after handler)
-    assert key in mw._timestamps
-
-    # Simulate time passing beyond timeout
-    mw._timestamps[key] = time.monotonic() - 10.0  # 10 seconds ago
-
-    await mw(handler, event, _make_data())
-    assert captured["current_state"] is None  # session expired
-
-    # Storage should be cleared too
-    assert await storage.get_state(key=key) is None
+    seen = await _run(mw)
+    assert seen["current_state"] is None
+    assert seen["expired_state"] == Form.name.state
+    assert await storage.get_state(KEY) is None
+    assert await storage.get_data(KEY) == {}
+    assert await storage.get_data(SESSION) == {}
 
 
-@pytest.mark.asyncio
-async def test_timeout_keeps_fresh_session() -> None:
-    """Fresh FSM session is not cleared."""
+async def test_expiry_survives_a_restart() -> None:
+    """The time is in the storage, not in the process: a new dispatcher sees it."""
     storage = MemoryStorage()
-    mw = FSMContextMiddleware(storage=storage, session_timeout=300.0)
-    event = _FakeEvent()
+    first = FSMContextMiddleware(storage=storage, session_timeout=5.0)
 
-    key = StorageKey(bot_id="test-token-12345", chat_id="chat-1", user_id="user-1")
-    await storage.set_state(key=key, state=Form.age.state)
-
-    captured: dict[str, Any] = {}
-
-    async def handler(ev: Any, data: dict[str, Any]) -> None:
-        captured["current_state"] = data["current_state"]
-
-    # First call — stamps timestamp
-    await mw(handler, event, _make_data())
-    assert captured["current_state"] == Form.age.state
-
-    # Second call — still fresh
-    await mw(handler, event, _make_data())
-    assert captured["current_state"] == Form.age.state
-
-
-@pytest.mark.asyncio
-async def test_timeout_cleans_up_on_clear() -> None:
-    """When handler clears state, timestamp is removed."""
-    storage = MemoryStorage()
-    mw = FSMContextMiddleware(storage=storage, session_timeout=60.0)
-    event = _FakeEvent()
-
-    key = StorageKey(bot_id="test-token-12345", chat_id="chat-1", user_id="user-1")
-    await storage.set_state(key=key, state=Form.name.state)
-
-    async def handler_set(ev: Any, data: dict[str, Any]) -> None:
-        pass  # state stays
-
-    await mw(handler_set, event, _make_data())
-    assert key in mw._timestamps
-
-    # Handler clears the state
-    async def handler_clear(ev: Any, data: dict[str, Any]) -> None:
-        await data["state"].clear()
-
-    await mw(handler_clear, event, _make_data())
-    assert key not in mw._timestamps
-
-
-@pytest.mark.asyncio
-async def test_timeout_stamps_on_new_state() -> None:
-    """When handler sets a new state, timestamp is recorded."""
-    storage = MemoryStorage()
-    mw = FSMContextMiddleware(storage=storage, session_timeout=60.0)
-    event = _FakeEvent()
-
-    key = StorageKey(bot_id="test-token-12345", chat_id="chat-1", user_id="user-1")
-
-    async def handler(ev: Any, data: dict[str, Any]) -> None:
+    async def ask(data: dict[str, Any]) -> None:
         await data["state"].set_state(Form.name)
 
-    await mw(handler, event, _make_data())
-    assert key in mw._timestamps
+    await _run(first, ask)
+    stamped = await storage.get_data(SESSION)
+    await storage.set_data(SESSION, {"at": stamped["at"] - 10})
+
+    restarted = FSMContextMiddleware(storage=storage, session_timeout=5.0)
+    assert (await _run(restarted))["current_state"] is None
+
+
+async def test_a_fresh_session_is_kept_and_its_time_moves_on() -> None:
+    storage = MemoryStorage()
+    mw = FSMContextMiddleware(storage=storage, session_timeout=300.0)
+    await storage.set_state(KEY, Form.age.state)
+
+    assert (await _run(mw))["current_state"] == Form.age.state
+    first = (await storage.get_data(SESSION))["at"]
+    assert (await _run(mw))["current_state"] == Form.age.state
+    assert (await storage.get_data(SESSION))["at"] >= first
+
+
+async def test_clearing_the_state_forgets_the_session() -> None:
+    storage = MemoryStorage()
+    mw = FSMContextMiddleware(storage=storage, session_timeout=60.0)
+    await storage.set_state(KEY, Form.name.state)
+    await _run(mw)
+    assert "at" in await storage.get_data(SESSION)
+
+    async def clear(data: dict[str, Any]) -> None:
+        await data["state"].clear()
+
+    await _run(mw, clear)
+    assert await storage.get_data(SESSION) == {}
+
+
+async def test_no_state_leaves_no_session_record() -> None:
+    storage = MemoryStorage()
+    await _run(FSMContextMiddleware(storage=storage, session_timeout=60.0))
+    assert await storage.get_data(SESSION) == {}
+
+
+async def test_dispatcher_handler_is_told_the_state_expired() -> None:
+    dp = Dispatcher(session_timeout=5.0)
+    await dp.storage.set_state(KEY, Form.name.state)
+    await dp.storage.set_data(SESSION, {"at": time.time() - 10})
+    told: list[str | None] = []
+
+    @dp.message()
+    async def on_message(message: Message, expired_state: str | None = None) -> None:
+        told.append(expired_state)
+
+    await dp.feed_update(_Bot(), _update())
+    await dp.feed_update(_Bot(), _update())
+    assert told == [Form.name.state, None]

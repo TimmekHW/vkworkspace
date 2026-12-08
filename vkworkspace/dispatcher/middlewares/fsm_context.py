@@ -1,48 +1,63 @@
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ...fsm.context import FSMContext
-from ...fsm.storage.base import BaseStorage, StorageKey
-from ...fsm.strategy import FSMStrategy
+from ...fsm.storage.base import SCENES_HISTORY_DESTINY, BaseStorage, StorageKey
+from ...fsm.strategy import FSMStrategy, apply_strategy
+from ...utils.token import bot_key
 from .base import BaseMiddleware
+from .user_context import chat_and_user_ids
+
+SESSION_DESTINY = "session"
 
 
 class FSMContextMiddleware(BaseMiddleware):
+    """The FSM state of every update, installed by the Dispatcher as ``dp.fsm``.
+
+    Puts into the data: ``state`` (:class:`FSMContext`, or ``None`` for an
+    update with neither a chat nor a user), ``current_state`` / ``raw_state``
+    (the state string or ``None``) and ``fsm_storage``.
+
+    With *session_timeout*, a state not touched for that many seconds is
+    cleared before the update is handled, and ``expired_state`` in the data
+    names the state that expired; the history of scenes is cleared with it.
+    The time of the last update is kept in the storage (destiny ``"session"``),
+    so it survives a restart and is shared by processes on one Redis.
+    """
+
     def __init__(
         self,
         storage: BaseStorage,
-        strategy: FSMStrategy = FSMStrategy.USER_IN_CHAT,
+        strategy: FSMStrategy | str = FSMStrategy.USER_IN_CHAT,
         session_timeout: float | None = None,
     ) -> None:
         self.storage = storage
-        self.strategy = strategy
+        self.strategy = FSMStrategy(strategy)
         self.session_timeout = session_timeout
-        self._timestamps: dict[StorageKey, float] = {}
 
-    def _build_key(self, event: Any, data: dict[str, Any]) -> StorageKey | None:
-        bot = data.get("bot")
-        chat = getattr(event, "chat", None)
-        from_user = getattr(event, "from_user", None)
-
-        chat_id = getattr(chat, "chat_id", None) if chat else None
-        user_id = getattr(from_user, "user_id", None) if from_user else None
-
-        if not chat_id and not user_id:
+    def resolve_key(self, bot: Any, update: Any) -> StorageKey | None:
+        """Key of the conversation the update belongs to; ``None`` without a chat and a user."""
+        payload = getattr(update, "payload", None) or {}
+        parts = apply_strategy(self.strategy, *chat_and_user_ids(payload))
+        if parts is None:
             return None
+        return StorageKey(bot_id=bot_key(bot), chat_id=parts[0], user_id=parts[1])
 
-        bot_id = bot.token[:16] if bot else "unknown"
+    def get_context(self, bot: Any, chat_id: str, user_id: str | None = None) -> FSMContext:
+        """The FSM context of a user in a chat — for admin commands, schedules, webhooks.
 
-        if self.strategy == FSMStrategy.USER_IN_CHAT:
-            return StorageKey(bot_id=bot_id, chat_id=chat_id or "", user_id=user_id or "")
-        if self.strategy == FSMStrategy.CHAT:
-            return StorageKey(bot_id=bot_id, chat_id=chat_id or "", user_id="")
-        if self.strategy == FSMStrategy.GLOBAL_USER:
-            return StorageKey(bot_id=bot_id, chat_id="", user_id=user_id or "")
-
-        return None
+        *user_id* defaults to *chat_id*: a private chat, where the chat is the user.
+        """
+        parts = apply_strategy(self.strategy, chat_id, user_id or chat_id)
+        if parts is None:
+            msg = "get_context() needs a chat_id"
+            raise ValueError(msg)
+        key = StorageKey(bot_id=bot_key(bot), chat_id=parts[0], user_id=parts[1])
+        return FSMContext(storage=self.storage, key=key)
 
     async def __call__(
         self,
@@ -50,35 +65,44 @@ class FSMContextMiddleware(BaseMiddleware):
         event: Any,
         data: dict[str, Any],
     ) -> Any:
-        key = self._build_key(event, data)
+        data["fsm_storage"] = self.storage
+        bot = data.get("bot")
+        key = self.resolve_key(bot, event) if bot is not None else None
+        if key is None:
+            data.update(state=None, current_state=None, raw_state=None)
+            return await handler(event, data)
 
-        if key is not None:
-            fsm_context = FSMContext(storage=self.storage, key=key)
-            current_state = await fsm_context.get_state()
-
-            if (
-                current_state is not None
-                and self.session_timeout is not None
-                and key in self._timestamps
-                and time.monotonic() - self._timestamps[key] > self.session_timeout
-            ):
-                await fsm_context.clear()
-                del self._timestamps[key]
-                current_state = None
-
-            data["state"] = fsm_context
-            data["current_state"] = current_state
-        else:
-            data["state"] = None
-            data["current_state"] = None
+        context = FSMContext(storage=self.storage, key=key)
+        # Set before the storage is read: when it fails, an error handler still gets them.
+        data.update(state=context, current_state=None, raw_state=None)
+        state = await context.get_state()
+        had_state = state is not None
+        if had_state and self.session_timeout is not None and await self._expired(key):
+            await context.clear()
+            await self.storage.set_data(self._session_key(key), {})
+            history = dataclasses.replace(key, destiny=SCENES_HISTORY_DESTINY)
+            await self.storage.set_data(history, {})
+            data["expired_state"] = state
+            state, had_state = None, False
+        data.update(state=context, current_state=state, raw_state=state)
 
         result = await handler(event, data)
 
-        if key is not None and self.session_timeout is not None:
-            new_state = await self.storage.get_state(key=key)
+        if self.session_timeout is not None:
+            new_state = await context.get_state()
             if new_state is not None:
-                self._timestamps[key] = time.monotonic()
-            elif key in self._timestamps:
-                del self._timestamps[key]
-
+                await self.storage.set_data(self._session_key(key), {"at": time.time()})
+            elif had_state:
+                await self.storage.set_data(self._session_key(key), {})
         return result
+
+    @staticmethod
+    def _session_key(key: StorageKey) -> StorageKey:
+        return dataclasses.replace(key, destiny=SESSION_DESTINY)
+
+    async def _expired(self, key: StorageKey) -> bool:
+        seen = (await self.storage.get_data(self._session_key(key))).get("at")
+        timeout = self.session_timeout
+        return (
+            timeout is not None and isinstance(seen, int | float) and time.time() - seen > timeout
+        )

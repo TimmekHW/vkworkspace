@@ -635,7 +635,7 @@ class TestPollingLoop:
         dp._running = True
         seen: list[int] = []
 
-        async def feed_update(bot: Any, update: Update) -> None:
+        async def feed_update(bot: Any, update: Update, **data: Any) -> None:
             if update.event_id == 1:
                 raise RuntimeError("storage is down")
             seen.append(update.event_id)

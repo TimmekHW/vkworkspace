@@ -261,6 +261,23 @@ class TestFailedChatAction:
         assert after == []
 
 
+class TestInitialSleepAndReuse:
+    @pytest.mark.asyncio
+    async def test_a_block_shorter_than_initial_sleep_shows_nothing(self):
+        bot = SimpleNamespace(send_actions=AsyncMock())
+        async with ChatActionSender(bot=bot, chat_id="c1", initial_sleep=0.2):  # type: ignore[arg-type]
+            await asyncio.sleep(0.01)
+        bot.send_actions.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_running_sender_cannot_be_entered_again(self):
+        bot = SimpleNamespace(send_actions=AsyncMock())
+        sender = ChatActionSender(bot=bot, chat_id="c1")  # type: ignore[arg-type]
+        async with sender:
+            with pytest.raises(RuntimeError, match="already running"):
+                await sender.__aenter__()
+
+
 class TestMessageTyping:
     @pytest.mark.asyncio
     async def test_message_typing(self):

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 from typing import Any
+
+from magic_filter import MagicFilter
 
 from .base import BaseFilter
 
@@ -33,11 +36,18 @@ class CommandObject:
     raw_text: str
     match: re.Match[str] | None = None
 
+    @property
+    def regexp_match(self) -> re.Match[str] | None:
+        """aiogram's name for :attr:`match`."""
+        return self.match
+
 
 class Command(BaseFilter):
     """Filter for bot commands (e.g. ``/start``, ``/help arg1 arg2``).
 
-    On match, injects ``command: CommandObject`` into handler kwargs.
+    On match, injects ``command: CommandObject`` into handler kwargs. The
+    command is read from the text of a message, or from the caption of a
+    file sent with it (``/import`` with a spreadsheet).
 
     Args:
         *commands: Command names or regex patterns to match.
@@ -45,6 +55,8 @@ class Command(BaseFilter):
         prefix: Command prefix(es). Default ``"/"``.
             Use ``("/" , "!", "")`` for multiple prefixes.
         ignore_case: Case-insensitive matching (default ``True``).
+        magic: A magic filter on the ``CommandObject``:
+            ``Command("ban", magic=F.args)`` — only with arguments.
 
     Examples::
 
@@ -60,13 +72,22 @@ class Command(BaseFilter):
         *commands: str | re.Pattern[str],
         prefix: str | tuple[str, ...] = "/",
         ignore_case: bool = True,
+        magic: MagicFilter | None = None,
     ) -> None:
+        if isinstance(prefix, str) and len(prefix) > 1 and not any(c.isalnum() for c in prefix):
+            warnings.warn(
+                f"Command(prefix={prefix!r}) is one {len(prefix)}-character prefix. For any "
+                f"of these characters write prefix={tuple(prefix)!r}; for this exact prefix, "
+                f"prefix=({prefix!r},)",
+                stacklevel=2,
+            )
         self.commands = commands
         self.prefixes: tuple[str, ...] = prefix if isinstance(prefix, tuple) else (prefix,)
         self.ignore_case = ignore_case
+        self.magic = magic
 
     async def __call__(self, event: Any, **kwargs: Any) -> bool | dict[str, Any]:
-        text = getattr(event, "text", None)
+        text = getattr(event, "content", None) or getattr(event, "text", None)
         if not text:
             return False
 
@@ -97,20 +118,27 @@ class Command(BaseFilter):
             raw_text=text,
         )
 
-        # Match any command if none specified
-        if not self.commands:
-            return {"command": cmd_obj}
+        if self.commands and not self._names_it(cmd_obj):
+            return False
+        result: dict[str, Any] = {"command": cmd_obj}
+        if self.magic is not None:
+            checked = self.magic.resolve(cmd_obj)
+            if not checked:
+                return False
+            if isinstance(checked, dict):
+                result.update(checked)
+        return result
 
+    def _names_it(self, cmd_obj: CommandObject) -> bool:
         for cmd in self.commands:
             if isinstance(cmd, re.Pattern):
-                match = cmd.match(command_text)
+                match = cmd.match(cmd_obj.command)
                 if match:
                     cmd_obj.match = match
-                    return {"command": cmd_obj}
+                    return True
             else:
                 target = cmd.lower() if self.ignore_case else cmd
-                actual = command_text.lower() if self.ignore_case else command_text
+                actual = cmd_obj.command.lower() if self.ignore_case else cmd_obj.command
                 if target == actual:
-                    return {"command": cmd_obj}
-
+                    return True
         return False

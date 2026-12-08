@@ -129,6 +129,10 @@ class _APIOutcomeUnknown(VKTeamsOutcomeUnknown, VKTeamsAPIError):
         self.original = None
 
 
+class SceneException(VKWorkspaceError):
+    """A scene is not registered, or is used outside of a :class:`SceneRegistry`."""
+
+
 class InvalidToken(VKWorkspaceError):
     pass
 

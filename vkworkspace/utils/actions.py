@@ -21,6 +21,13 @@ Provides two ways to show a chat action indicator:
     async with message.typing():
         result = await slow_computation()
 
+3. **Middleware** — for every message handler, as in aiogram::
+
+    dp.message.middleware(ChatActionMiddleware())
+
+    @router.message(Command("search"), flags={"chat_action": "looking"})
+    async def search(message: Message): ...
+
 A chat action that fails to send is logged and sent again on the next
 interval; it never raises into the handler.
 """
@@ -30,19 +37,28 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import warnings
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
+from vkworkspace.dispatcher.flags import get_flag
+from vkworkspace.dispatcher.middlewares.base import BaseMiddleware
 from vkworkspace.enums.chat_action import ChatAction
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from vkworkspace.client.bot import Bot
 
 logger = logging.getLogger(__name__)
 
 
-async def _send_until_cancelled(bot: Any, chat_id: str, action: str, interval: float) -> None:
+async def _send_until_cancelled(
+    bot: Any, chat_id: str, action: str, interval: float, initial_sleep: float = 0.0
+) -> None:
     """Send *action* every *interval* seconds; a failed send is logged, not raised."""
+    if initial_sleep > 0:
+        await asyncio.sleep(initial_sleep)
     failures = 0
     while True:
         try:
@@ -71,6 +87,7 @@ def typing_action(
     *,
     action: str | ChatAction = ChatAction.TYPING,
     interval: float = 3.0,
+    initial_sleep: float = 0.0,
 ) -> Any:
     """Show a chat action while the handler is running.
 
@@ -91,6 +108,8 @@ def typing_action(
             ``ChatAction.LOOKING``.
         interval: How often to resend the action in seconds (default 3).
             VK Teams typing indicator expires after ~5s.
+        initial_sleep: Seconds to wait before the first action: a handler
+            that answers sooner shows none (default 0).
     """
 
     def decorator(
@@ -105,7 +124,9 @@ def typing_action(
             if not chat_id or not bot:
                 return await fn(event, **kwargs)
 
-            task = asyncio.create_task(_send_until_cancelled(bot, chat_id, str(action), interval))
+            task = asyncio.create_task(
+                _send_until_cancelled(bot, chat_id, str(action), interval, initial_sleep)
+            )
             try:
                 return await fn(event, **kwargs)
             finally:
@@ -130,6 +151,8 @@ class ChatActionSender:
         action: Action to send (default ``ChatAction.TYPING``).
         interval: Resend interval in seconds (default 3.0).
             VK Teams indicator expires after ~5 s.
+        initial_sleep: Seconds to wait before the first action: a block that
+            ends sooner shows none (default 0).
 
     Example::
 
@@ -155,16 +178,27 @@ class ChatActionSender:
         *,
         action: str | ChatAction = ChatAction.TYPING,
         interval: float = 3.0,
+        initial_sleep: float = 0.0,
     ) -> None:
         self.bot = bot
         self.chat_id = chat_id
         self.action = str(action)
         self.interval = interval
+        self.initial_sleep = initial_sleep
         self._task: asyncio.Task[None] | None = None
 
+    @property
+    def running(self) -> bool:
+        return self._task is not None
+
     async def __aenter__(self) -> Self:
+        if self._task is not None:
+            msg = "This ChatActionSender is already running"
+            raise RuntimeError(msg)
         self._task = asyncio.create_task(
-            _send_until_cancelled(self.bot, self.chat_id, self.action, self.interval)
+            _send_until_cancelled(
+                self.bot, self.chat_id, self.action, self.interval, self.initial_sleep
+            )
         )
         return self
 
@@ -178,19 +212,86 @@ class ChatActionSender:
     @classmethod
     def typing(
         cls,
-        bot: Bot,
         chat_id: str,
+        bot: Bot,
         interval: float = 3.0,
+        initial_sleep: float = 0.0,
     ) -> ChatActionSender:
         """Shortcut for ``ChatActionSender(..., action=ChatAction.TYPING)``."""
-        return cls(bot=bot, chat_id=chat_id, action=ChatAction.TYPING, interval=interval)
+        chat_id, bot = _chat_and_bot(chat_id, bot)
+        return cls(
+            bot=bot,
+            chat_id=chat_id,
+            action=ChatAction.TYPING,
+            interval=interval,
+            initial_sleep=initial_sleep,
+        )
 
     @classmethod
     def looking(
         cls,
-        bot: Bot,
         chat_id: str,
+        bot: Bot,
         interval: float = 3.0,
+        initial_sleep: float = 0.0,
     ) -> ChatActionSender:
         """Shortcut for ``ChatActionSender(..., action=ChatAction.LOOKING)``."""
-        return cls(bot=bot, chat_id=chat_id, action=ChatAction.LOOKING, interval=interval)
+        chat_id, bot = _chat_and_bot(chat_id, bot)
+        return cls(
+            bot=bot,
+            chat_id=chat_id,
+            action=ChatAction.LOOKING,
+            interval=interval,
+            initial_sleep=initial_sleep,
+        )
+
+
+def _chat_and_bot(chat_id: Any, bot: Any) -> tuple[Any, Any]:
+    """``(chat_id, bot)``; the 2.x order ``typing(bot, chat_id)`` still works, with a warning."""
+    if isinstance(bot, str) and not isinstance(chat_id, str):
+        warnings.warn(
+            "ChatActionSender.typing(bot, chat_id) is deprecated: the order is "
+            "(chat_id, bot) as in aiogram; pass them by name. Removed in 4.0.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return bot, chat_id
+    return chat_id, bot
+
+
+class ChatActionMiddleware(BaseMiddleware):
+    """Shows a chat action while each message handler runs, as in aiogram.
+
+    Register it as an inner middleware of the message observer::
+
+        dp.message.middleware(ChatActionMiddleware())
+
+    The flag ``chat_action`` of a handler sets the action: ``"looking"``, or
+    ``{"action": "looking", "interval": 2, "initial_sleep": 1}``. Without the
+    flag the action is ``typing``; ``False`` shows none for that handler.
+    """
+
+    async def __call__(
+        self,
+        handler: Callable[[Any, dict[str, Any]], Awaitable[Any]],
+        event: Any,
+        data: dict[str, Any],
+    ) -> Any:
+        from vkworkspace.types.message import Message
+
+        chat_action = get_flag(data, "chat_action")
+        if not isinstance(event, Message) or chat_action is False:
+            return await handler(event, data)
+        kwargs: dict[str, Any] = {}
+        if isinstance(chat_action, dict):
+            settings = cast(dict[str, Any], chat_action)
+            if initial_sleep := settings.get("initial_sleep"):
+                kwargs["initial_sleep"] = initial_sleep
+            if interval := settings.get("interval"):
+                kwargs["interval"] = interval
+            if action := settings.get("action"):
+                kwargs["action"] = action
+        elif chat_action and not isinstance(chat_action, bool):
+            kwargs["action"] = chat_action
+        async with ChatActionSender(bot=data["bot"], chat_id=event.chat.chat_id, **kwargs):
+            return await handler(event, data)

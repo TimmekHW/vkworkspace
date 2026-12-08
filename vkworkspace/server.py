@@ -51,13 +51,20 @@ Embed into existing async app::
 
     # In your FastAPI / Quart startup:
     asyncio.create_task(server.start())
+
+Security: the server listens on ``127.0.0.1`` unless told otherwise. On any
+other address it refuses to start without ``api_key`` — whoever reaches the
+port could make the bot write anything to anyone::
+
+    server = BotServer(token="TOKEN", host="0.0.0.0", api_key=os.environ["BOT_API_KEY"])
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
+import hmac
+import ipaddress
 import json
 import logging
 import signal
@@ -66,6 +73,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from vkworkspace.client.bot import Bot
+from vkworkspace.dispatcher.event.handler import HookObject
 
 logger = logging.getLogger(__name__)
 
@@ -77,8 +85,28 @@ _STATUS_TEXT = {
     401: "Unauthorized",
     404: "Not Found",
     405: "Method Not Allowed",
+    408: "Request Timeout",
+    411: "Length Required",
+    413: "Content Too Large",
     500: "Internal Server Error",
+    503: "Service Unavailable",
 }
+
+
+class _BadRequest(Exception):
+    def __init__(self, status: int, error: str) -> None:
+        super().__init__(error)
+        self.status = status
+        self.error = error
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class BotServer:
@@ -101,32 +129,55 @@ class BotServer:
         - ``on_startup`` / ``on_shutdown`` lifecycle hooks
         - ``include_router()`` for VK Teams polling alongside HTTP
         - ``get_state()`` for FSM access from route handlers
+        - ``GET /health``: 200 while polling gets events, 503 once it has
+          been failing for :attr:`POLLING_HEALTH_LIMIT` seconds
 
     Args:
-        token: Bot token from BotFather.
+        token: Bot token.
         api_url: VK Teams API base URL.
-        host: Bind address (default ``"0.0.0.0"``).
+        host: Bind address (default ``"127.0.0.1"``, this machine only).
         port: Bind port (default ``8080``).
-        api_key: Optional ``X-Api-Key`` header for request authentication.
+        api_key: Key a request must carry in the ``X-Api-Key`` header.
+            Required for a *host* other than the loopback.
+        allow_unauthenticated: Listen on another address without
+            ``api_key`` — only where the network itself keeps strangers out.
+        dispatcher: A :class:`Dispatcher` of your own (its strategy, storage,
+            application data); otherwise ``include_router`` makes one.
+        max_body: Largest request body in bytes (default 1 MiB); larger → 413.
+        read_timeout: Seconds a client may take to send its request (default 10).
+        max_connections: Requests handled at once (default 100); more → 503.
         **bot_kwargs: Extra arguments for :class:`Bot`
             (``proxy``, ``rate_limit``, ``parse_mode``, ``retry_on_5xx``, etc.).
     """
+
+    # Seconds of failing polling after which /health answers 503.
+    POLLING_HEALTH_LIMIT = 60.0
 
     def __init__(
         self,
         token: str,
         api_url: str = "https://api.icq.net/bot/v1",
-        host: str = "0.0.0.0",
+        host: str = "127.0.0.1",
         port: int = 8080,
         api_key: str | None = None,
+        *,
+        allow_unauthenticated: bool = False,
+        dispatcher: Any | None = None,
+        max_body: int = 1024 * 1024,
+        read_timeout: float = 10.0,
+        max_connections: int = 100,
         **bot_kwargs: Any,
     ) -> None:
         self.bot = Bot(token=token, api_url=api_url, **bot_kwargs)
         self.host = host
         self.port = port
         self.api_key = api_key
+        self.allow_unauthenticated = allow_unauthenticated
+        self.max_body = max_body
+        self.read_timeout = read_timeout
+        self._connections = asyncio.Semaphore(max_connections)
         self._routes: dict[str, tuple[set[str], RouteHandler]] = {}
-        self._dispatcher: Any | None = None
+        self._dispatcher: Any | None = dispatcher
         self._running = False
         self._shutdown_event = asyncio.Event()
         self._on_startup: list[Callable[..., Any]] = []
@@ -219,23 +270,25 @@ class BotServer:
 
         return decorator
 
+    def _hook_data(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"bot": self.bot, "bots": (self.bot,), "server": self}
+        if self._dispatcher is not None:
+            data = {**self._dispatcher.workflow_data, **data, "dispatcher": self._dispatcher}
+        return data
+
     async def _emit_startup(self) -> None:
+        data = self._hook_data()
         for cb in self._on_startup:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+            await HookObject(cb).call(**data)
         if self._dispatcher:
-            await self._dispatcher.emit_startup()
+            await self._dispatcher.emit_startup(**data)
 
     async def _emit_shutdown(self) -> None:
+        data = self._hook_data()
         for cb in self._on_shutdown:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+            await HookObject(cb).call(**data)
         if self._dispatcher:
-            await self._dispatcher.emit_shutdown()
+            await self._dispatcher.emit_shutdown(**data)
 
     # ── VK Teams event handling ───────────────────────────────────────
 
@@ -295,15 +348,7 @@ class BotServer:
             msg = "No router included. Call include_router() first."
             raise RuntimeError(msg)
 
-        from vkworkspace.fsm.context import FSMContext
-        from vkworkspace.fsm.storage.base import StorageKey
-
-        key = StorageKey(
-            bot_id=self.bot.token[:16],
-            chat_id=chat_id,
-            user_id=user_id or chat_id,
-        )
-        return FSMContext(storage=self._dispatcher.storage, key=key)
+        return self._dispatcher.fsm_context(self.bot, chat_id, user_id)
 
     # ── properties ─────────────────────────────────────────────────────
 
@@ -314,8 +359,8 @@ class BotServer:
 
     # ── HTTP parsing ──────────────────────────────────────────────────
 
-    @staticmethod
     async def _read_request(
+        self,
         reader: asyncio.StreamReader,
     ) -> tuple[str | None, str | None, dict[str, str], dict[str, str], bytes]:
         """Parse HTTP/1.1 request → (method, path, query, headers, body)."""
@@ -342,12 +387,21 @@ class BotServer:
             if line in (b"\r\n", b"\n", b""):
                 break
             decoded = line.decode("utf-8", errors="replace").strip()
-            if ": " in decoded:
-                key, value = decoded.split(": ", 1)
-                headers[key.lower()] = value
+            if ":" in decoded:
+                key, value = decoded.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
 
         # Body
-        content_length = int(headers.get("content-length", "0"))
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            raise _BadRequest(411, "chunked bodies are not supported: send Content-Length")
+        try:
+            content_length = int(headers.get("content-length", "0"))
+        except ValueError:
+            raise _BadRequest(400, "invalid Content-Length") from None
+        if content_length < 0:
+            raise _BadRequest(400, "invalid Content-Length")
+        if content_length > self.max_body:
+            raise _BadRequest(413, f"body over {self.max_body} bytes")
         body = await reader.readexactly(content_length) if content_length > 0 else b""
 
         return method, path, query, headers, body
@@ -371,31 +425,65 @@ class BotServer:
 
     # ── connection handler ────────────────────────────────────────────
 
+    def _health(self) -> tuple[int, dict[str, Any]]:
+        info: dict[str, Any] = {"ok": True, "routes": list(self._routes.keys())}
+        if self._dispatcher is not None:
+            failing = self._dispatcher.polling_failing_for
+            info["polling"] = "failing" if failing else "ok"
+            if failing:
+                info["polling_failing_for"] = round(failing)
+            if failing >= self.POLLING_HEALTH_LIMIT:
+                info["ok"] = False
+                return 503, info
+        return 200, info
+
     async def _handle_connection(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if self._connections.locked():
+            with contextlib.suppress(Exception):
+                self._write_response(writer, 503, {"ok": False, "error": "too many requests"})
+                await writer.drain()
+            writer.close()
+            return
+        async with self._connections:
+            await self._serve(reader, writer)
+
+    async def _serve(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
         try:
-            method, path, query, headers, body = await self._read_request(reader)
+            try:
+                async with asyncio.timeout(self.read_timeout):
+                    method, path, query, headers, body = await self._read_request(reader)
+            except TimeoutError:
+                self._write_response(writer, 408, {"ok": False, "error": "request timeout"})
+                await writer.drain()
+                return
+            except _BadRequest as bad:
+                self._write_response(writer, bad.status, {"ok": False, "error": bad.error})
+                await writer.drain()
+                return
 
             if method is None or path is None:
                 return
 
             # Auth
-            if self.api_key and headers.get("x-api-key", "") != self.api_key:
+            if self.api_key and not hmac.compare_digest(
+                headers.get("x-api-key", "").encode(), self.api_key.encode()
+            ):
                 self._write_response(writer, 401, {"ok": False, "error": "unauthorized"})
                 await writer.drain()
                 return
 
             # Built-in: GET /health
             if path == "/health" and method == "GET":
-                info: dict[str, Any] = {
-                    "ok": True,
-                    "routes": list(self._routes.keys()),
-                    "polling": self._dispatcher is not None,
-                }
-                self._write_response(writer, 200, info)
+                status, info = self._health()
+                self._write_response(writer, status, info)
                 await writer.drain()
                 return
 
@@ -473,7 +561,18 @@ class BotServer:
         Use inside an existing loop::
 
             asyncio.create_task(server.start())
+
+        Raises:
+            ValueError: *host* is not the loopback and there is no ``api_key``.
         """
+        if not _is_loopback(self.host) and not self.api_key and not self.allow_unauthenticated:
+            msg = (
+                f"BotServer on {self.host} without api_key: anyone who reaches port "
+                f"{self.port} could make the bot send messages. Pass api_key=..., keep "
+                "host='127.0.0.1', or pass allow_unauthenticated=True where the network "
+                "itself keeps strangers out."
+            )
+            raise ValueError(msg)
         self._running = True
         self._shutdown_event.clear()
 
@@ -484,8 +583,13 @@ class BotServer:
         )
 
         tasks: list[asyncio.Task[None]] = []
+        started = False
         try:
+            if self._dispatcher is not None:
+                # After the server is up: /health answers while the token is checked.
+                await self._dispatcher._prepare_bot(self.bot)
             await self._emit_startup()
+            started = True
 
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -506,7 +610,10 @@ class BotServer:
 
             if self._dispatcher:
                 self._dispatcher._running = True
-                tasks.append(asyncio.create_task(self._dispatcher._polling(self.bot)))
+                # Application data is read live by the dispatcher for every update.
+                data = {"bots": (self.bot,), "server": self, "dispatcher": self._dispatcher}
+                polling = self._dispatcher._polling(self.bot, data=data)
+                tasks.append(asyncio.create_task(polling))
                 logger.info("Polling enabled — bot handlers will receive VK Teams events")
 
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -523,8 +630,13 @@ class BotServer:
                 self._dispatcher._running = False
             srv.close()
             await srv.wait_closed()
-            await self._emit_shutdown()
-            await self.bot.close()
+            try:
+                if started:
+                    await self._emit_shutdown()
+            finally:
+                await self.bot.close()
+                if self._dispatcher is not None:
+                    await self._dispatcher.storage.close()
 
     def stop(self) -> None:
         """Stop the server gracefully.

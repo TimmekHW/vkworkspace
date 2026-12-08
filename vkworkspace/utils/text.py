@@ -17,6 +17,9 @@ Two approaches:
     content = Text("Hello, ", Bold("World"), "!")
     await message.answer(**content.as_kwargs())   # text + parse_mode auto
 
+    # Layout helpers, as in aiogram:
+    content = as_section(Bold("Summary:"), as_list(as_key_value("Correct", 4), "Done"))
+
 Nodes render through a *dialect* — the formatting rules of one VK Teams server
 version (see :mod:`vkworkspace.formatting`). A style the dialect does not
 support is rendered as plain text instead of markup.
@@ -716,6 +719,65 @@ class Raw(_Node):
         return [self]
 
 
+# ── Layout helpers, as in aiogram.utils.formatting ───────────
+
+
+def _part(item: object) -> str | _Node:
+    return item if isinstance(item, _Node) else str(item)
+
+
+def as_line(*items: object, end: str = "\n", sep: str = "") -> Text:
+    """*items* as one line: joined with *sep*, ended with *end*."""
+    parts: list[str | _Node] = []
+    for index, item in enumerate(items):
+        if index and sep:
+            parts.append(sep)
+        parts.append(_part(item))
+    return Text(*parts, end)
+
+
+def as_list(*items: object, sep: str = "\n") -> Text:
+    """*items* one per line (joined with *sep*)."""
+    parts: list[str | _Node] = []
+    for index, item in enumerate(items):
+        if index:
+            parts.append(sep)
+        parts.append(_part(item))
+    return Text(*parts)
+
+
+def as_marked_list(*items: object, marker: str = "- ") -> Text:
+    """*items* one per line, each after *marker*."""
+    return as_list(*(Text(marker, _part(item)) for item in items))
+
+
+def as_numbered_list(*items: object, start: int = 1, fmt: str = "{}. ") -> Text:
+    """*items* one per line, numbered from *start* in the format *fmt*."""
+    return as_list(
+        *(Text(fmt.format(index), _part(item)) for index, item in enumerate(items, start))
+    )
+
+
+def as_section(title: object, *body: object) -> Text:
+    """*title* on its own line, then *body*."""
+    return Text(_part(title), "\n", *(_part(item) for item in body))
+
+
+def as_marked_section(title: object, *body: object, marker: str = "- ") -> Text:
+    """*title*, then *body* as a marked list."""
+    return as_section(title, as_marked_list(*body, marker=marker))
+
+
+def as_numbered_section(title: object, *body: object, start: int = 1, fmt: str = "{}. ") -> Text:
+    """*title*, then *body* as a numbered list."""
+    return as_section(title, as_numbered_list(*body, start=start, fmt=fmt))
+
+
+def as_key_value(key: object, value: object) -> Text:
+    """``key: value`` with the key in bold."""
+    return Text(Bold(_part(key), ":"), " ", _part(value))
+
+
 # ── split() helpers ──────────────────────────────────────────
 
 
@@ -827,7 +889,8 @@ html = _HTML()
 
 
 def split_text(text: str, max_length: int = 4096) -> list[str]:
-    """Split text into chunks of at most *max_length* characters.
+    """Split text into chunks of at most *max_length* characters, as the server counts
+    them (UTF-16 code units: an emoji is two).
 
     Tries to split on newlines first, then on spaces, then hard-cuts.
     For a formatted node use :meth:`Text.split` — it never cuts inside markup.
@@ -839,25 +902,36 @@ def split_text(text: str, max_length: int = 4096) -> list[str]:
         for chunk in split_text(long_text):
             await message.answer(chunk)
     """
-    if len(text) <= max_length:
+    if _width(text) <= max_length:
         return [text]
 
     chunks: list[str] = []
     while text:
-        if len(text) <= max_length:
+        if _width(text) <= max_length:
             chunks.append(text)
             break
+        limit = _fitting_prefix(text, max_length)
 
         # Try to split at last newline within limit
-        cut = text.rfind("\n", 0, max_length)
+        cut = text.rfind("\n", 0, limit)
         if cut == -1 or cut == 0:
             # Try to split at last space
-            cut = text.rfind(" ", 0, max_length)
+            cut = text.rfind(" ", 0, limit)
         if cut == -1 or cut == 0:
             # Hard cut
-            cut = max_length
+            cut = limit
 
         chunks.append(text[:cut])
         text = text[cut:].lstrip("\n")
 
     return chunks
+
+
+def _fitting_prefix(text: str, limit: int) -> int:
+    """How many characters of *text* fit into *limit* UTF-16 code units (at least one)."""
+    width = 0
+    for index, char in enumerate(text):
+        width += 2 if ord(char) > 0xFFFF else 1
+        if width > limit:
+            return max(index, 1)
+    return len(text)

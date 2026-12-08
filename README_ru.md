@@ -29,10 +29,12 @@
 - [Inline-клавиатуры](#inline-клавиатуры)
 - [FSM (конечный автомат состояний)](#fsm-конечный-автомат-состояний)
 - [Middleware (промежуточное ПО)](#middleware-промежуточное-по)
+- [Переводы (i18n)](#переводы-i18n)
 - [Методы объекта Message](#методы-объекта-message)
 - [Все методы Bot API](#все-методы-bot-api)
 - [Инъекция зависимостей в хендлеры](#инъекция-зависимостей-в-хендлеры)
 - [Мини-приложения + Боты](#мини-приложения--боты)
+- [BotServer и RedisListener](#botserver-и-redislistener)
 - [Версии и совместимость](#версии-и-совместимость)
 - [Тестирование](#тестирование)
 - [Примеры](#примеры)
@@ -100,6 +102,9 @@ Framework overhead — **НОЛЬ** в реальных условиях. Сет
 - **Гибкая фильтрация** — `Command`, `StateFilter`, `ChatTypeFilter`, `CallbackData`, фильтры `Reply/Forward/File/Image/Video/Audio/Voice/Sticker/Mention/Sender/URL`, regex, магические фильтры
 - **Кастомные префиксы команд** — `Command("start", prefix=("/", "!", ""))` для любого стиля
 - **FSM** — конечный автомат состояний с бэкендами Memory и Redis
+- **Сцены** — шаг диалога классом со своими хендлерами, «назад» и «выход», как `aiogram.fsm.scene`
+- **Классовые хендлеры** — `MessageHandler`, `CallbackQueryHandler`, `ErrorHandler`, как в aiogram
+- **Переводы** — `I18n`, `gettext` / `lazy_gettext` и middleware языка, как `aiogram.utils.i18n`
 - **Middleware** — пайплайн inner/outer для логирования, авторизации, троттлинга
 - **Форматирование текста** — хелперы `md`, `html` для MarkdownV2/HTML + `FormatBuilder` для offset/length + `split_text` для длинных сообщений
 - **Markdown от LLM** — `from_markdown()` переводит GFM в то, что рисует ваша версия сервера VK Teams (диалекты по файлу на версию), и режет длинные ответы, не ломая разметку
@@ -135,6 +140,12 @@ pip install vkworkspace[redis]
 
 ```bash
 pip install "vkworkspace[markdown]"
+```
+
+С переводами (`vkworkspace.utils.i18n`, ставит Babel):
+
+```bash
+pip install "vkworkspace[i18n]"
 ```
 
 ## Быстрый старт
@@ -435,18 +446,21 @@ await message.answer("обычный текст", parse_mode=None)
 ```python
 dp = Dispatcher(
     storage=MemoryStorage(),            # Хранилище FSM (по умолчанию: MemoryStorage)
-    fsm_strategy="user_in_chat",        # Стратегия ключей FSM
+    fsm_strategy="user_in_chat",        # Чей это разговор: "user_in_chat", "chat", "global_user"
     handle_edited_as_message=False,     # Роутить правки в @router.message
+    db=pool,                            # Данные приложения: придут в хендлеры, фильтры, middleware, хуки
 )
+dp["config"] = settings                 # то же самое
 
-# Хуки жизненного цикла
+# Хуки жизненного цикла получают то, что назвали: bot, bots, dispatcher, router, данные приложения
 @dp.on_startup
-async def on_start():
-    print("Бот запущен!")
+async def on_start(bot: Bot, db: Database):
+    me = await bot.me()                 # профиль бота, спрашивается один раз
+    await db.connect()
 
 @dp.on_shutdown
-async def on_stop():
-    print("Бот остановлен!")
+async def on_stop(db: Database):
+    await db.close()
 
 # Подключение роутеров
 dp.include_router(router)
@@ -455,14 +469,26 @@ dp.include_routers(admin_router, user_router)
 # Запуск polling (поддерживает несколько ботов)
 await dp.start_polling(bot)
 await dp.start_polling(bot1, bot2, skip_updates=True)
+dp.run_polling(bot)                     # из обычного скрипта: сам запускает цикл событий
 ```
 
-Каждое событие обрабатывается в своей задаче, поэтому медленный или зависший обработчик не задерживает поллинг и другие чаты. События **одного чата** по-прежнему обрабатываются по одному, в порядке прихода — шаги FSM и нажатие кнопки после сообщения не обгоняют друг друга. Обработчик, который работает дольше 60 секунд, перестаёт задерживать следующие события своего чата, поэтому обработчик, который никогда не завершится, не заглушит чат.
+Перед опросом диспетчер спрашивает у сервера, кто этот бот: токен, который сервер отверг трижды подряд, — это `InvalidToken` при старте, а не бот, который вечно опрашивает и никому не отвечает. Пустой токен или токен с пробелом и переводом строки — `InvalidToken` уже в `Bot()`. `await dp.stop()` ждёт полной остановки: обработчики закончили, хуки отработали, боты закрыты.
+
+Каждое событие обрабатывается в своей задаче, поэтому медленный или зависший обработчик не задерживает поллинг и другие разговоры. События **одного разговора** обрабатываются по одному, в порядке прихода: шаги FSM и нажатие кнопки после сообщения не обгоняют друг друга. Чей это разговор, задаёт `fsm_strategy` — это тот же ключ, что у состояния FSM:
+
+| `fsm_strategy` | Разговор | Групповой чат |
+|---|---|---|
+| `"user_in_chat"` (по умолчанию) | человек в чате | участники обрабатываются одновременно, у каждого своё состояние |
+| `"chat"` | весь чат | по одному событию на чат, одно состояние на всех |
+| `"global_user"` | человек во всех чатах сразу | участники обрабатываются одновременно |
+
+Если обработчики группового чата меняют общее состояние (одна заявка или один инцидент на чат) и исход зависит от порядка, ставьте `Dispatcher(fsm_strategy="chat")`. В личке чат и человек совпадают, разницы нет. События без автора — вход и выход участников, смена информации о чате — относятся к своему чату.
+
+Следующее событие разговора ждёт предыдущий обработчик, сколько бы тот ни работал: порядок не нарушается. Пока событие ждёт, раз в 60 секунд работы обработчика в лог пишется WARNING — чей разговор, какое событие обрабатывается и сколько событий его ждут (`Dispatcher.SLOW_HANDLER_WARNING`, `None` — не писать). У методов бота свои сроки; внешнему вызову, который может зависнуть, срок ставит обработчик — например, `async with asyncio.timeout(120):`.
 
 ```python
 await dp.start_polling(
     bot,
-    handle_as_tasks=True,          # по умолчанию; False = обрабатывать внутри цикла поллинга, по одному
     tasks_concurrency_limit=50,    # не больше 50 работающих обработчиков на бота (по умолчанию без лимита)
     tasks_shutdown_timeout=10,     # при остановке столько ждать работающие обработчики (по умолчанию 10с)
 )
@@ -497,17 +523,58 @@ router = Router(name="my_router")
 @router.changed_chat_info(...)    # Изменилась информация о чате
 @router.callback_query(...)       # Нажата кнопка
 
-# Обработчик ошибок — ловит исключения из любого хендлера
-@router.error()
-async def on_error(event, error: Exception) -> None:
-    print(f"Ошибка: {error}")
-
 # Подроутеры для модульного кода
 admin_router = Router(name="admin")
 user_router = Router(name="user")
 main_router = Router()
 main_router.include_routers(admin_router, user_router)
+
+# Фильтр на весь роутер: не прошёл — роутер и его подроутеры пропускают событие
+admin_router.message.filter(SenderFilter(["boss@corp"]))
 ```
+
+Роутер пробует свои хендлеры по порядку регистрации, затем подроутеры по порядку подключения; событие берёт первый хендлер, чьи фильтры прошли. `include_router` возвращает подключённый роутер и не даст собрать петлю.
+
+### Классовые хендлеры
+
+Как `aiogram.handlers`: класс вместо функции, событие в `self.event`, данные в `self.data`.
+
+```python
+from vkworkspace.handlers import CallbackQueryHandler, MessageHandler, MessageHandlerCommandMixin
+
+@router.message(Command("order"))
+class Order(MessageHandlerCommandMixin, MessageHandler):
+    async def handle(self) -> None:
+        await self.event.answer(f"Заказ {self.command.args}")   # self.bot, self.chat, self.from_user
+
+@router.callback_query(F.callback_data == "save")
+class Save(CallbackQueryHandler):
+    async def handle(self) -> None:
+        await self.event.answer("Сохранено")
+```
+
+Для ошибок — `ErrorHandler`: `self.exception`, `self.exception_name`, `self.exception_message`.
+
+### Обработка ошибок
+
+Обработчик ошибок получает `ErrorEvent`: исключение, сырое событие и типизированное событие (`Message`, `CallbackQuery`, …; `None`, если событие не разобралось), а по имени — данные события (`event_chat`, `event_from_user`, `state`, данные приложения). Сюда попадают ошибки хендлеров, фильтров, middleware, хранилища FSM и разбора события.
+
+```python
+from vkworkspace.filters import ExceptionMessageFilter, ExceptionTypeFilter
+from vkworkspace.types import ErrorEvent
+
+@router.error(ExceptionTypeFilter(VKTeamsNetworkError))
+async def on_network(event: ErrorEvent) -> None:
+    logger.warning("Сеть: %s", event)
+
+@router.error()
+async def on_error(event: ErrorEvent) -> None:
+    logger.error("Событие %s упало", event.update.event_id, exc_info=event.exception)
+    if isinstance(event.event, Message):
+        await event.event.answer("Что-то пошло не так, мы уже разбираемся")
+```
+
+Ошибку, которую обработчик ошибок обработал, библиотека не пишет в лог как ERROR; необработанная пишется со стеком. Обработчик 2.x, у которого первый параметр — исключение (`error: Exception`, `exc`, `e`), по-прежнему получает исключение, с `DeprecationWarning`, до 4.0.
 
 ## Фильтры
 
@@ -524,6 +591,9 @@ from vkworkspace.filters import Command
 @router.message(Command("start", prefix="/"))           # Только /start
 @router.message(Command("menu", prefix=("/", "!", ""))) # /menu, !menu, menu
 
+# Только с аргументами
+@router.message(Command("ban", magic=F.args))
+
 # Regex-команды
 import re
 @router.message(Command(re.compile(r"cmd_\d+")))        # /cmd_1, /cmd_42, ...
@@ -538,9 +608,11 @@ async def ban_user(message: Message, command: CommandObject) -> None:
 `CommandObject` инжектится в хендлер:
 - `prefix` — совпавший префикс (`"/"`, `"!"`, и т.д.)
 - `command` — имя команды (`"ban"`)
-- `args` — аргументы после команды (`"user123"`)
+- `args` — аргументы после команды (`"user123"`; `""`, если их нет)
 - `raw_text` — полный текст сообщения
-- `match` — `re.Match`, если использовался regex-паттерн
+- `match` (он же `regexp_match`) — `re.Match`, если использовался regex-паттерн
+
+Команда читается из текста сообщения или из подписи к файлу: `/import` с таблицей попадёт в хендлер `Command("import")`. Строка `prefix="/!"` — это один префикс из двух символов; для «`/` или `!`» пишите `prefix=("/", "!")`.
 
 ### Магический фильтр (F)
 
@@ -554,16 +626,30 @@ from vkworkspace import F
 @router.message(F.chat.type == "private")            # Личный чат
 @router.message(F.chat.type.in_(["private", "group"]))
 @router.callback_query(F.callback_data == "confirm")
+
+# .as_() передаёт значение в хендлер
+@router.message(F.text.regexp(r"заказ (\d+)").as_("order"))
+async def on_order(message: Message, order: re.Match[str]) -> None:
+    await message.answer(f"Заказ №{order.group(1)}")
+
+# Фильтр по данным: F.event — событие, остальное — данные (приложения, state, …)
+@router.message(MagicData(F.event.from_user.user_id.in_(F.admins)))
 ```
+
+Ошибка внутри магического фильтра — например, сравнение строки с числом — попадает в обработчик ошибок, а не превращается молча в «не подходит».
 
 ### Фильтр состояний
 
 ```python
 from vkworkspace.filters.state import StateFilter
 
-@router.message(StateFilter(Form.name))     # Конкретное состояние
-@router.message(StateFilter("*"))           # Любое состояние (не None)
-@router.message(StateFilter(None))          # Нет состояния (по умолчанию)
+@router.message(Form.name)                        # Состояние — само по себе фильтр
+@router.message(Form)                             # Любое состояние группы, вложенные тоже
+@router.message(StateFilter(Form.name, Form.age)) # Одно из нескольких
+@router.message(StateFilter(Form))                # То же, что Form
+@router.message(StateFilter("*"))                 # Любое состояние, в том числе никакого (any_state)
+@router.message(StateFilter(None))                # Нет состояния (default_state)
+@router.message(~StateFilter(None))               # В каком-то состоянии
 ```
 
 ### Другие фильтры
@@ -622,23 +708,43 @@ async def on_urgent(message: Message, regexp_parts_match) -> None:
 async def on_url(message: Message, url: str) -> None:
     await message.answer(f"Найдена ссылка: {url}")
 
-# Комбинирование фильтров через &, |, ~
+# Комбинирование фильтров через &, |, ~ — значения фильтров (command, regexp_match) сохраняются
 @router.message(ChatTypeFilter("private") & Command("secret"))
+@router.message(Command("ban") | Command("kick"))
+async def moderate(message: Message, command: CommandObject) -> None: ...
+
+# and_f / or_f / invert_f — для чего угодно, в том числе функций и F
+@router.message(or_f(F.text == "да", F.text == "yes"))
 ```
 
+`F.text & Command("x")` не работает: `&` забирает магический фильтр слева. Пишите `Command("x") & F.text` или передавайте фильтры отдельными аргументами — это тоже «и».
+
 ### Свои фильтры
+
+Фильтр — функция или класс, который получает событие и те данные, что назвал по имени. `True`/`False` — подходит или нет; `dict` — подходит, и его значения уйдут в хендлер. `None` и другие ложные значения — «не подходит».
 
 ```python
 from vkworkspace.filters.base import BaseFilter
 
 class IsAdmin(BaseFilter):
-    async def __call__(self, event, **kwargs) -> bool:
-        admins = await event.bot.get_chat_admins(event.chat.chat_id)
+    async def __call__(self, event, bot: Bot) -> bool:
+        admins = await bot.get_chat_admins(event.chat.chat_id)
         return any(a.user_id == event.from_user.user_id for a in admins)
 
 @router.message(IsAdmin())
 async def admin_only(message: Message) -> None:
     await message.answer("Панель администратора")
+
+# Обычная функция тоже фильтр; данные — по имени параметра
+@router.message(lambda message, admins: message.from_user.user_id in admins)
+```
+
+Фильтр-функция (`def`) выполняется в отдельном потоке, как и обычный хендлер, и блокирующий код в ней не останавливает бота. Магические фильтры (`F...`) — дешёвые проверки атрибутов, они выполняются в цикле событий; магический фильтр, который зовёт блокирующий код, уведите в поток через `blocking`:
+
+```python
+from vkworkspace.filters import blocking
+
+@router.message(blocking(F.from_user.user_id.func(load_role_from_db) == "admin"))
 ```
 
 ## Форматирование текста
@@ -719,6 +825,19 @@ content.as_html(), content.as_markdown(), content.as_plain()
 ```
 
 Доступные ноды: `Text`, `Bold`, `Italic`, `Underline`, `Strikethrough`, `Code`, `Pre`, `Link`, `Mention`, `Quote`, `OrderedList`, `UnorderedList`, `Raw`
+
+Раскладка, как в `aiogram.utils.formatting`: `as_list`, `as_marked_list`, `as_numbered_list`, `as_section`, `as_marked_section`, `as_numbered_section`, `as_key_value`, `as_line`:
+
+```python
+from vkworkspace.utils.text import Bold, as_key_value, as_list, as_marked_section, as_section
+
+content = as_list(
+    as_section(Bold("Итоги:"), as_list(as_key_value("Верно", 4), as_key_value("Ошибок", 1))),
+    as_marked_section(Bold("Ответы:"), "Париж", "Мадрид"),
+    sep="\n\n",
+)
+await message.answer(content)
+```
 
 У каждой ноды есть `as_plain()` (без разметки, для `parse_mode=None`) и `split()` (см. ниже).
 
@@ -826,13 +945,37 @@ builder = InlineKeyboardBuilder()
 builder.button(text="Да", callback_data="confirm", style=ButtonStyle.PRIMARY)
 builder.button(text="Нет", callback_data="cancel", style=ButtonStyle.ATTENTION)
 builder.button(text="Может быть", callback_data="maybe")
-builder.adjust(2, 1)  # Ряд 1: 2 кнопки, Ряд 2: 1 кнопка
+builder.adjust(2, 1)  # Ряд 1: 2 кнопки, дальше — по 1
 
 await message.answer("Вы уверены?", inline_keyboard_markup=builder.as_markup())
 
-# Копирование и модификация
+# Копирование (независимая копия) и сборка из частей
 builder2 = builder.copy()
 builder2.button(text="Ещё", callback_data="extra")
+builder2.attach(other_builder)
+```
+
+Раскладка как в aiogram: `button()` заполняет ряд до 8 кнопок, `adjust(1, 2)` повторяет последний размер (`repeat=True` — по кругу), ряды идут в порядке вызовов. `callback_data` принимает и объект `CallbackDataFactory` — он упакуется сам. Клавиатуру, которую сервер не примет, отправка не выбросит молча, а ответит `TypeError`.
+
+### Нажатия кнопок
+
+`query.answer()` возвращает `True` или `False` и не бросает исключение: на сервере, который на каждый `answerCallbackQuery` отвечает «Server error», обработчик доделает свою работу. Сбой пишется в лог — WARNING в первый раз.
+
+Чтобы ни одна кнопка не крутилась, подключите `CallbackAnswerMiddleware`: он отвечает на нажатие после хендлера (или до него), даже если хендлер упал.
+
+```python
+from vkworkspace.utils import CallbackAnswer, CallbackAnswerMiddleware
+
+dp.callback_query.middleware(CallbackAnswerMiddleware())         # нажатия, которые взял хендлер
+dp.callback_query.outer_middleware(CallbackAnswerMiddleware())   # все нажатия
+
+@router.callback_query(F.callback_data == "save")
+async def save(query: CallbackQuery, callback_answer: CallbackAnswer) -> None:
+    await storage.save(...)
+    callback_answer.text = "Сохранено"
+
+@router.callback_query(F.callback_data == "report", flags={"callback_answer": {"pre": True}})
+async def report(query: CallbackQuery) -> None: ...   # ответ сразу, до долгой работы
 ```
 
 ## FSM (конечный автомат состояний)
@@ -855,34 +998,39 @@ async def start(message: Message, state: FSMContext) -> None:
     await state.set_state(Form.name)
     await message.answer("Как тебя зовут?") #Данил Колбосенко
 
-# 3. Хендлер для состояния Form.name
-@router.message(StateFilter(Form.name), F.text)
+# 3. Хендлер для состояния Form.name — состояние само по себе фильтр
+@router.message(Form.name, F.text)
 async def process_name(message: Message, state: FSMContext) -> None:
     await state.update_data(name=message.text)     # Сохраняем имя
     await state.set_state(Form.age)                # Переходим к следующему
     await message.answer("Сколько тебе лет?") #6
 
 # 4. Хендлер для состояния Form.age
-@router.message(StateFilter(Form.age), F.text)
+@router.message(Form.age, F.text)
 async def process_age(message: Message, state: FSMContext) -> None:
-    data = await state.get_data()                  # Получаем все данные
-    await message.answer(f"Имя: {data['name']}, Возраст: {message.text}")
+    name = await state.get_value("name")           # Одно значение
+    await message.answer(f"Имя: {name}, Возраст: {message.text}")
     await state.clear()                            # Очищаем состояние
 
 # 5. Подключаем хранилище
 dp = Dispatcher(storage=MemoryStorage())          # В памяти (для разработки)
 
-from vkworkspace.fsm.storage.redis import RedisStorage
-dp = Dispatcher(storage=RedisStorage())           # Redis (для продакшена)
+from vkworkspace.fsm.storage import RedisStorage
+dp = Dispatcher(storage=RedisStorage.from_url("redis://localhost:6379/0"))  # Redis (для продакшена)
 ```
 
 Методы FSMContext:
 - `await state.get_state()` — текущее состояние (или `None`)
 - `await state.set_state(Form.name)` — перейти в состояние
 - `await state.get_data()` — получить сохранённые данные (dict)
-- `await state.update_data(key=value)` — добавить/обновить данные
+- `await state.get_value("name", default)` — одно значение
+- `await state.update_data(key=value)` / `update_data({"user-id": 42})` — добавить/обновить данные
 - `await state.set_data({...})` — заменить все данные
 - `await state.clear()` — очистить состояние и данные
+
+Вложенные группы получают полное имя (`"Order.Delivery:address"`), группа целиком — фильтр и `in` для всех своих состояний; `State("имя")` сохраняет своё имя. Состояние другого человека — для админ-команд и расписаний — `dp.fsm_context(bot, chat_id, user_id)`: тот же ключ, что видят его хендлеры.
+
+В Redis значения хранятся как JSON: `datetime`, `Decimal`, `UUID` возвращаются строками, модели pydantic — словарями (свой формат — `json_dumps` / `json_loads`). `MemoryStorage` один раз предупредит о данных, которые Redis не примет, чтобы это не всплыло только в продакшене. В ключах Redis — id бота, а не кусок токена; ключи 2.x `start_polling` переносит сам.
 
 ### Таймаут FSM-сессий
 
@@ -895,13 +1043,76 @@ dp = Dispatcher(
 )
 ```
 
-Если пользователь начал заполнять форму и не завершил её за 5 минут, следующее сообщение очистит состояние и пройдёт как обычное — больше никаких "Введите возраст" через 3 дня тишины.
+Если пользователь начал заполнять форму и не завершил её за 5 минут, следующее сообщение очистит состояние и пройдёт как обычное — больше никаких "Введите возраст" через 3 дня тишины. Время последнего события хранится в самом хранилище, поэтому срок переживает рестарт и деплой. В данных этого сообщения `expired_state` назовёт истёкшее состояние — скажите человеку, что форма истекла:
+
+```python
+@router.message(Command("start"))
+async def start(message: Message, expired_state: str | None = None) -> None:
+    if expired_state:
+        await message.answer("Прошлая заявка не была закончена и истекла — начнём заново.")
+```
 
 По умолчанию отключено (`session_timeout=None`).
 
+### Сцены
+
+Сцена — шаг диалога классом: своё состояние, свои хендлеры и действия на вход и выход. Перенесены из `aiogram.fsm.scene` без изменений API:
+
+```python
+from vkworkspace.fsm.scene import After, Scene, SceneRegistry, ScenesManager, on
+
+QUESTIONS = ["Столица Франции?", "Столица Испании?"]
+
+class Quiz(Scene, state="quiz"):
+    @on.message.enter()                           # вход в сцену
+    async def on_enter(self, message: Message, state: FSMContext, step: int = 0) -> None:
+        if step >= len(QUESTIONS):
+            return await self.wizard.exit()
+        await state.update_data(step=step)
+        await message.answer(QUESTIONS[step])
+
+    @on.message.exit()                            # выход из сцены
+    async def on_exit(self, message: Message, state: FSMContext) -> None:
+        await message.answer(f"Ответы: {await state.get_value('answers', {})}")
+        await state.set_data({})
+
+    @on.message(F.text == "назад")
+    async def back(self, message: Message, state: FSMContext) -> None:
+        step = await state.get_value("step", 0)
+        await (self.wizard.back(step=step - 1) if step else self.wizard.exit())
+
+    cancel = on.message(F.text == "выход", after=After.exit())
+
+    @on.message(F.text)
+    async def answer(self, message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        answers = {**data.get("answers", {}), str(data["step"]): message.text}
+        await state.update_data(answers=answers)
+        await self.wizard.retake(step=data["step"] + 1)
+
+dp = Dispatcher()
+dp.message.register(Quiz.as_handler(), Command("quiz"))    # вход по команде
+
+@dp.message(Command("start"))
+async def start(message: Message, scenes: ScenesManager) -> None:
+    await scenes.close()                          # выйти из активной сцены
+
+SceneRegistry(dp).add(Quiz)
+```
+
+- Хендлеры сцены работают, только пока разговор в её состоянии; кнопки — в любом, с `callback_query_without_state=True`.
+- `self.wizard`: `goto(Другая)`, `back()`, `exit()`, `retake()`, данные состояния. `scenes` (`ScenesManager`) — в любом хендлере: `enter(Сцена)`, `close()`.
+- Настройки — ключами класса: `Scene, state="quiz", reset_data_on_enter=True, reset_history_on_enter=True`. Подкласс наследует настройки и хендлеры базовой сцены.
+- История для `back()` хранится в том же хранилище, под destiny `"scenes_history"`; истёкшая сессия (`session_timeout`) чистит и её.
+
 ## Middleware (промежуточное ПО)
 
-Middleware — это обёртка вокруг хендлера. Можно добавить логику до и после обработки события.
+Middleware — это обёртка вокруг обработки события. Как в aiogram, их два вида:
+
+- `outer_middleware` — до фильтров, для каждого события, которое дошло до роутера: контекст лога, доступ, диагностика;
+- `middleware` (внутренний) — вокруг хендлера, чьи фильтры прошли; видит его в `data["handler"]` и его флаги.
+
+Один middleware на все типы событий — `dp.update.outer_middleware(...)`: он видит каждое событие уже с `event_chat`, `event_from_user` и `state`.
 
 ```python
 from vkworkspace import BaseMiddleware
@@ -929,11 +1140,64 @@ class ThrottleMiddleware(BaseMiddleware):
         self.last[uid] = now
         return await handler(event, data)
 
-# Регистрация на конкретном типе событий
-router.message.middleware.register(LoggingMiddleware())
-router.message.middleware.register(ThrottleMiddleware(delay=0.5))
-router.callback_query.middleware.register(LoggingMiddleware())
+# Регистрация
+dp.update.outer_middleware(LoggingMiddleware())             # все события
+router.message.outer_middleware(ThrottleMiddleware(0.5))    # все сообщения роутера
+router.message.middleware(TimingMiddleware())               # вокруг хендлера, который взял событие
+
+# Middleware-функция и декоратор
+@router.message.middleware()
+async def timing(handler, event, data):
+    started = time.monotonic()
+    try:
+        return await handler(event, data)
+    finally:
+        logger.info("%s: %.0f ms", data["handler"].callback.__name__, (time.monotonic() - started) * 1000)
 ```
+
+Флаги — настройки хендлера для middleware: `flags={"rate": 5}` в регистрации или `@flags.rate(5)`; читаются `get_flag(data, "rate")`. Ключи `data` описаны в `MiddlewareData` (TypedDict).
+
+«Печатает…» на каждом хендлере сообщений — `ChatActionMiddleware`, как в aiogram; флаг `chat_action` выбирает действие:
+
+```python
+from vkworkspace.utils import ChatActionMiddleware
+
+dp.message.middleware(ChatActionMiddleware())
+
+@router.message(Command("search"), flags={"chat_action": "looking"})      # «смотрит»
+@router.message(Command("report"), flags={"chat_action": {"initial_sleep": 1}})  # не мигать на быстрых ответах
+@router.message(Command("ping"), flags={"chat_action": False})            # без индикатора
+```
+
+## Переводы (i18n)
+
+Как `aiogram.utils.i18n`: каталоги gettext, язык на каждое событие, `_()` и ленивый `__()` для текстов, заданных при импорте. Ставится extra `vkworkspace[i18n]` (Babel).
+
+```python
+from vkworkspace.utils.i18n import FSMI18nMiddleware, I18n
+from vkworkspace.utils.i18n import gettext as _
+from vkworkspace.utils.i18n import lazy_gettext as __
+
+i18n = I18n(path="locales", default_locale="ru", domain="messages")
+FSMI18nMiddleware(i18n).setup(dp)
+
+@router.message(F.text == __("Меню"))
+async def menu(message: Message) -> None:
+    await message.answer(_("Выберите раздел"))
+
+@router.callback_query(F.callback_data.startswith("lang:"))
+async def choose(query: CallbackQuery, state: FSMContext, i18n_middleware: FSMI18nMiddleware) -> None:
+    await i18n_middleware.set_locale(state, query.callback_data.removeprefix("lang:"))
+    await query.message.answer(_("Язык сохранён"))
+```
+
+```bash
+pybabel extract -k _:1,1t -k _:1,2 -k __ -o locales/messages.pot .
+pybabel init -i locales/messages.pot -d locales -D messages -l en
+pybabel compile -d locales -D messages
+```
+
+VK Teams не присылает язык пользователя, поэтому `SimpleI18nMiddleware` из aiogram нет: язык — это выбор человека (`FSMI18nMiddleware`), один на всех (`ConstI18nMiddleware`) или ваш `get_locale` в подклассе `I18nMiddleware`. `FSMI18nMiddleware` хранит язык отдельно от данных формы (destiny `"locale"`): `state.clear()` и истёкшая сессия его не сбрасывают.
 
 ## Методы объекта Message
 
@@ -1043,10 +1307,14 @@ async def on_thread_msg(message: Message):
 async def full_handler(
     message: Message,              # Объект сообщения
     bot: Bot,                      # Экземпляр бота
-    state: FSMContext,             # Контекст FSM (если настроено хранилище)
+    state: FSMContext,             # Контекст FSM
+    raw_state: str | None,         # Текущее состояние строкой (он же current_state)
     command: CommandObject,        # Распарсенная команда (от фильтра Command)
-    raw_event: dict,               # Сырой event из VK Teams API
-    event_type: str,               # "message", "callback_query", и т.д.
+    event_chat: Chat,              # Чат события
+    event_from_user: Contact,      # Автор события
+    event_update: Update,          # Сырое событие VK Teams (он же raw_event)
+    dispatcher: Dispatcher,        # Диспетчер
+    db: Database,                  # Данные приложения: Dispatcher(db=...)
 ) -> None:
     ...
 
@@ -1054,6 +1322,15 @@ async def full_handler(
 @router.message(F.text)
 async def simple(message: Message) -> None:
     await message.answer(message.text)
+```
+
+Хендлер может быть и обычной функцией (`def`). Тогда он выполняется в отдельном потоке (`asyncio.to_thread`), и блокирующий код в нём — `requests`, работа с файлами, вычисления — не останавливает бота. Так же выполняются фильтры-функции и хуки `on_startup` / `on_shutdown`, объявленные через `def`. Методы бота — корутины, и в таком хендлере их не дождаться. Чтобы ответить, верните корутину — библиотека дождётся её сама:
+
+```python
+@router.message(Command("report"))
+def report(message: Message):
+    text = build_report_synchronously()            # блокирующий код
+    return message.answer(text)
 ```
 
 ## Мини-приложения + Боты
@@ -1076,6 +1353,22 @@ await message.answer(
 ```
 
 > Мини-приложения регистрируются через **Метабот** (`/newapp`) — тот же бот, который используется для управления ботами (`/newbot`).
+
+## BotServer и RedisListener
+
+`BotServer` — HTTP API, через которое другие системы (Zabbix, Grafana, PHP) заставляют бота действовать; `RedisListener` — обработчик задач из Redis Streams. Оба могут заодно опрашивать VK Teams (`include_router`).
+
+```python
+server = BotServer(token="TOKEN", api_url="...", host="0.0.0.0", api_key=os.environ["BOT_API_KEY"])
+
+listener = RedisListener("redis://localhost:6379", bot=bot, max_retries=3)
+```
+
+- `BotServer` по умолчанию слушает только `127.0.0.1`. На другом адресе без `api_key` он не запустится: любой, кто дотянется до порта, мог бы писать от имени бота. Где сеть сама не пускает чужих — `allow_unauthenticated=True`.
+- Лимиты: тело не больше `max_body` (1 МиБ, иначе 413), запрос — за `read_timeout` (10 с, иначе 408), одновременно не больше `max_connections` (100, иначе 503).
+- `GET /health` отвечает 503, когда опрос VK Teams не получает событий дольше 60 секунд, — проверка живости контейнера видит мёртвый опрос.
+- `BotServer(dispatcher=dp)` — со своим диспетчером: стратегия, хранилище, данные приложения.
+- `RedisListener`: `max_retries` — всего попыток, первая тоже; сообщение, которое не подошло к модели, сразу уходит в `<stream>:dead`; сообщения упавшего воркера группы подхватываются; потребитель по умолчанию — `<hostname>-<pid>`. Остановка — за секунды.
 
 ## Примеры
 
@@ -1160,9 +1453,10 @@ vkworkspace/
 ├── enums/           # EventType, ChatType, ParseMode, ButtonStyle, ...
 ├── dispatcher/      # Dispatcher, Router, EventObserver, Middleware pipeline
 ├── filters/         # Command, StateFilter, CallbackData, ChatType, Regexp
-├── fsm/             # StatesGroup, State, FSMContext, Memory/Redis хранилища
+├── fsm/             # StatesGroup, State, FSMContext, сцены (scene.py), Memory/Redis хранилища
+├── handlers/        # Классовые хендлеры: MessageHandler, CallbackQueryHandler, ErrorHandler
 ├── formatting/      # from_markdown, диалекты по версиям сервера (dialects/*.toml)
-└── utils/           # InlineKeyboardBuilder, магический фильтр (F), форматирование текста (md, html, split_text)
+└── utils/           # InlineKeyboardBuilder, магический фильтр (F), форматирование текста (md, html, split_text), i18n
 ```
 
 ## Требования

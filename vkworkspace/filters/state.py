@@ -1,35 +1,58 @@
 from __future__ import annotations
 
+from inspect import isclass
 from typing import Any
 
-from ..fsm.state import State
+from ..fsm.state import State, StatesGroup
 from .base import BaseFilter
+
+StateType = str | State | StatesGroup | type[StatesGroup] | None
 
 
 class StateFilter(BaseFilter):
-    """
-    Filter by FSM state.
+    """The conversation is in one of *states*.
 
     Usage::
 
-        @router.message(StateFilter(MyStates.waiting_name))
-        @router.message(StateFilter("*"))   # any state
-        @router.message(StateFilter(None))  # no state (default)
+        @router.message(StateFilter(Form.name))             # one state
+        @router.message(StateFilter(Form.name, Form.age))   # any of these
+        @router.message(StateFilter(Form))                  # any state of a group, nested ones too
+        @router.message(StateFilter("*"))                   # any state, none included
+        @router.message(StateFilter(None))                  # in no state
+
+    A state or a group can also be passed as a filter itself:
+    ``@router.message(Form.name)``.
     """
 
-    def __init__(self, state: State | str | None) -> None:
-        self.state = state
+    __slots__ = ("states",)
 
-    async def __call__(self, event: Any, **kwargs: Any) -> bool:
-        current_state = kwargs.get("current_state")
+    def __init__(self, *states: StateType) -> None:
+        if not states:
+            msg = "StateFilter needs at least one state (None = no state)"
+            raise ValueError(msg)
+        for state in states:
+            if not (
+                state is None
+                or isinstance(state, str | State | StatesGroup)
+                or (isclass(state) and issubclass(state, StatesGroup))
+            ):
+                msg = f"StateFilter takes states, groups, strings or None, not {state!r}"
+                raise TypeError(msg)
+        self.states = states
 
-        if self.state == "*":
-            return current_state is not None
-
-        if self.state is None:
-            return current_state is None
-
-        if isinstance(self.state, State):
-            return current_state == self.state.state
-
-        return current_state == self.state
+    async def __call__(self, event: Any, raw_state: str | None = None, **kwargs: Any) -> bool:
+        for state in self.states:
+            if state is None:
+                if raw_state is None:
+                    return True
+            elif state == "*":
+                return True
+            elif isinstance(state, str):
+                if raw_state == state:
+                    return True
+            elif isinstance(state, State | StatesGroup):
+                if state(event, raw_state=raw_state):
+                    return True
+            elif state()(event, raw_state=raw_state):
+                return True
+        return False

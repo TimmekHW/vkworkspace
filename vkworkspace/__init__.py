@@ -24,6 +24,7 @@ from vkworkspace.__meta__ import __version__
 from vkworkspace.client.bot import Bot
 from vkworkspace.client.ssl_utils import make_ssl_context
 from vkworkspace.dispatcher.dispatcher import Dispatcher
+from vkworkspace.dispatcher.flags import flags
 from vkworkspace.dispatcher.middlewares.base import BaseMiddleware
 from vkworkspace.dispatcher.router import Router
 from vkworkspace.listener import RedisListener
@@ -70,5 +71,6 @@ __all__ = [
     "Scheduler",
     "__version__",
     "enable_debug",
+    "flags",
     "make_ssl_context",
 ]

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from .event.bases import UNHANDLED
-from .event.observer import EventObserver
+from .event.observer import ErrorObserver, EventObserver, HookObserver
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +26,11 @@ class Router:
         - ``@router.pinned_message()`` — message pinned
         - ``@router.unpinned_message()`` — message unpinned
         - ``@router.changed_chat_info()`` — chat info changed
-        - ``@router.error()`` — unhandled exceptions
+        - ``@router.error()`` — unhandled exceptions, as :class:`~vkworkspace.types.ErrorEvent`
 
-    Handler priority: routers are checked in include order.
-    First matching handler wins; remaining handlers are skipped.
+    Handler priority: a router tries its own handlers in registration order,
+    then its sub-routers in include order. The first handler whose filters
+    pass handles the event.
 
     Example::
 
@@ -49,6 +49,8 @@ class Router:
         dp.include_routers(admin_router, user_router)
     """
 
+    _includable = True
+
     def __init__(self, name: str | None = None) -> None:
         self.name = name or self.__class__.__name__
         self._sub_routers: list[Router] = []
@@ -64,7 +66,7 @@ class Router:
         self.left_chat_members = EventObserver(router=self, event_name="left_chat_members")
         self.changed_chat_info = EventObserver(router=self, event_name="changed_chat_info")
         self.callback_query = EventObserver(router=self, event_name="callback_query")
-        self.error = EventObserver(router=self, event_name="error")
+        self.error = ErrorObserver(router=self, event_name="error")
 
         self.observers: dict[str, EventObserver] = {
             "message": self.message,
@@ -79,133 +81,146 @@ class Router:
             "error": self.error,
         }
 
-        self._on_startup: list[Callable[..., Any]] = []
-        self._on_shutdown: list[Callable[..., Any]] = []
+        self.startup = HookObserver()
+        self.shutdown = HookObserver()
 
-    def include_router(self, router: Router) -> None:
-        """Attach a sub-router. Handlers in it will be checked after this router's own handlers.
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.name!r}>"
 
-        Args:
-            router: Router to include. A router can only be included once.
+    @property
+    def parent_router(self) -> Router | None:
+        return self._parent_router
+
+    @property
+    def sub_routers(self) -> list[Router]:
+        return list(self._sub_routers)
+
+    @property
+    def chain_head(self) -> Iterator[Router]:
+        """This router, its parent, …, the root."""
+        router: Router | None = self
+        while router is not None:
+            yield router
+            router = router._parent_router
+
+    @property
+    def chain_tail(self) -> Iterator[Router]:
+        """This router and every router below it."""
+        yield self
+        for router in self._sub_routers:
+            yield from router.chain_tail
+
+    def include_router(self, router: Router) -> Router:
+        """Attach a sub-router. Its handlers are tried after this router's own.
+
+        Returns:
+            The included router.
 
         Raises:
-            RuntimeError: If the router is already attached to another parent.
+            TypeError: *router* is not a ``Router``.
+            RuntimeError: *router* is a ``Dispatcher``, is already included somewhere,
+                is this router, or contains this router.
         """
+        if not isinstance(router, Router):
+            msg = f"include_router() takes a Router, not {type(router).__name__}"
+            raise TypeError(msg)
+        if not router._includable:
+            msg = f"{router!r} cannot be included into another router"
+            raise RuntimeError(msg)
         if router._parent_router is not None:
-            raise RuntimeError(
-                f"Router '{router.name}' is already included in "
-                f"router '{router._parent_router.name}'"
-            )
+            msg = f"{router!r} is already included in {router._parent_router!r}"
+            raise RuntimeError(msg)
+        if router is self or any(parent is router for parent in self.chain_head):
+            msg = f"Including {router!r} into {self!r} makes a loop"
+            raise RuntimeError(msg)
         router._parent_router = self
         self._sub_routers.append(router)
+        return router
 
     def include_routers(self, *routers: Router) -> None:
-        """Attach multiple sub-routers at once. Order = handler priority.
+        """Attach several sub-routers. Order = handler priority.
 
         Example::
 
             dp.include_routers(admin_router, user_router, fallback_router)
         """
+        if not routers:
+            msg = "include_routers() needs at least one router"
+            raise ValueError(msg)
         for router in routers:
             self.include_router(router)
 
-    async def propagate_event(
-        self,
-        update_type: str,
-        event: Any,
-        **kwargs: Any,
-    ) -> Any:
+    async def propagate_event(self, update_type: str, event: Any, **kwargs: Any) -> Any:
+        """Offer *event* to this router and its sub-routers; ``UNHANDLED`` if none took it."""
+        kwargs["event_router"] = self
         observer = self.observers.get(update_type)
-        if observer is None:
-            return UNHANDLED
 
-        sub_routers = self._sub_routers
+        async def propagate(event_: Any, **data: Any) -> Any:
+            return await self._propagate_event(observer, update_type, event_, **data)
 
-        async def _inner(ev: Any, data: dict[str, Any]) -> Any:
-            result = await observer.trigger(ev, **data)
-            if result is not UNHANDLED:
-                return result
-            for sub_router in sub_routers:
-                result = await sub_router.propagate_event(
-                    update_type=update_type,
-                    event=ev,
-                    **data,
-                )
-                if result is not UNHANDLED:
-                    return result
-            return UNHANDLED
+        if observer is not None:
+            return await observer.wrap_outer_middleware(propagate, event, kwargs)
+        return await propagate(event, **kwargs)
 
-        wrapped: Any = _inner
-        for mw in reversed(observer.middleware.middlewares):
-
-            def _make_wrapper(
-                middleware: Any,
-                prev: Any,
-            ) -> Any:
-                async def _call(ev: Any, data: dict[str, Any]) -> Any:
-                    return await middleware(prev, ev, data)
-
-                return _call
-
-            wrapped = _make_wrapper(mw, wrapped)
-
-        return await wrapped(event, kwargs)
+    async def _propagate_event(
+        self, observer: EventObserver | None, update_type: str, event: Any, **kwargs: Any
+    ) -> Any:
+        if observer is not None:
+            matched, data = await observer.check_root_filters(event, **kwargs)
+            if not matched:
+                return UNHANDLED
+            kwargs.update(data)
+            response = await observer.trigger(event, **kwargs)
+            if response is not UNHANDLED:
+                return response
+        for router in self._sub_routers:
+            response = await router.propagate_event(update_type=update_type, event=event, **kwargs)
+            if response is not UNHANDLED:
+                return response
+        return UNHANDLED
 
     def on_startup(self, callback: Callable[..., Any] | None = None) -> Any:
         """Register a startup hook. Runs before polling starts.
 
-        Can be used as a decorator or called directly::
+        A hook gets what its signature names: ``bot``, ``bots``,
+        ``dispatcher``, ``router`` and the application data
+        (``Dispatcher(**data)``). Can be used as a decorator or called
+        directly::
 
             @dp.on_startup
-            async def setup():
-                print("Bot is starting...")
+            async def setup(bot: Bot, db: Database):
+                await db.connect()
 
             # or
             dp.on_startup(my_setup_function)
         """
-        if callback:
-            self._on_startup.append(callback)
-            return callback
-
-        def decorator(cb: Callable[..., Any]) -> Callable[..., Any]:
-            self._on_startup.append(cb)
-            return cb
-
-        return decorator
+        if callback is not None:
+            return self.startup.register(callback)
+        return self.startup.register
 
     def on_shutdown(self, callback: Callable[..., Any] | None = None) -> Any:
         """Register a shutdown hook. Runs after polling stops.
 
-        Example::
+        Takes the same arguments as a startup hook. Example::
 
             @dp.on_shutdown
-            async def cleanup():
+            async def cleanup(db: Database):
                 await db.close()
         """
-        if callback:
-            self._on_shutdown.append(callback)
-            return callback
+        if callback is not None:
+            return self.shutdown.register(callback)
+        return self.shutdown.register
 
-        def decorator(cb: Callable[..., Any]) -> Callable[..., Any]:
-            self._on_shutdown.append(cb)
-            return cb
-
-        return decorator
-
-    async def emit_startup(self) -> None:
-        for cb in self._on_startup:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+    async def emit_startup(self, **kwargs: Any) -> None:
+        """Run the startup hooks of this router, then of its sub-routers."""
+        kwargs["router"] = self
+        await self.startup.trigger(**kwargs)
         for sub in self._sub_routers:
-            await sub.emit_startup()
+            await sub.emit_startup(**kwargs)
 
-    async def emit_shutdown(self) -> None:
-        for cb in self._on_shutdown:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+    async def emit_shutdown(self, **kwargs: Any) -> None:
+        """Run the shutdown hooks of this router, then of its sub-routers."""
+        kwargs["router"] = self
+        await self.shutdown.trigger(**kwargs)
         for sub in self._sub_routers:
-            await sub.emit_shutdown()
+            await sub.emit_shutdown(**kwargs)

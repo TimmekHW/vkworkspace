@@ -18,6 +18,7 @@ python examples/echo_bot.py
 | [filters.py](features/filters.py) | All built-in filters: file/image/video/audio/voice/sticker, mention, sender, URL, callback-data regex |
 | [formatting.py](features/formatting.py) | `md.*`, `html.*`, `Bold(...)`, `FormatBuilder`, `split_text` |
 | [fsm.py](features/fsm.py) | Finite State Machine for multi-step dialogs |
+| [scenes.py](features/scenes.py) | Scenes, as in aiogram: a quiz with `on.message.enter()`, «back» from the history, `After.exit()` |
 | [files.py](features/files.py) | 8 ways to send files + voice conversion |
 | [typing_actions.py](features/typing_actions.py) | `@typing_action`, `message.typing()`, `answer_chat_action()` |
 | [middleware.py](features/middleware.py) | Custom middleware for logging and access control |

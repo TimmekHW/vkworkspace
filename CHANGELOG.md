@@ -5,6 +5,128 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - 2026-12-08
+
+**The library takes on the routing, the order and the failures, the way aiogram does.** Middlewares, filters, error handlers, application data, hooks, FSM states, scenes, class-based handlers and translations work as in aiogram 3; the updates of a conversation are handled in order by the library itself, however long a handler runs; a failure the bot cannot see — a filter that matches everything, a button that reaches no handler, an error handler that never runs — is an error or a log line now.
+
+Why: a comparison with aiogram 3.34 found what a vkworkspace bot had to write by hand, and fourteen ways it broke without an error. In 2.x a handler that ran longer than 60 seconds stopped holding back its chat, and `handle_as_tasks=False`, offered by the 2.0 notes, stopped the whole bot while one handler ran.
+
+### Upgrading from 2.x
+
+**1. You register middlewares with `router.<event>.middleware(...)`** — such a middleware now runs around the handler whose filters passed, as in aiogram, and sees it in `data["handler"]` with its flags. In 2.x it ran before the filters, for every event that reached the router. A middleware that must see every event — log context, access control, diagnostics — goes to `outer_middleware`, which now works (2.x accepted it and never ran it); one for every event type goes to `dp.update.outer_middleware` once:
+
+```python
+dp.update.outer_middleware(LogContext())                # every update, before anything else
+router.message.outer_middleware(AdminOnly(admins))     # every message of this router
+router.message.middleware(Throttle())                  # around the handler that matched
+```
+
+**2. Your bot works in group chats, and its handlers change state the chat shares** — one ticket or one incident per chat. Members of a group chat are now handled at the same time, each in a conversation of their own; in 2.x a chat was handled one update at a time. To keep that, `dp = Dispatcher(fsm_strategy="chat")`. The FSM state follows the same key: with `"chat"` all members of a chat share one state. Private chats are not affected.
+
+**3. You have error handlers** — they get an `ErrorEvent`: `event.exception`, `event.update` (the raw event) and `event.event` (the typed `Message`, `CallbackQuery`, …, or `None` when the update could not be parsed), plus the data of the update: `event_chat`, `event_from_user`, `state`, application data. A 2.x handler whose first parameter is the exception — annotated as an exception, or named `error`, `exc`, `e` — still gets the exception, it and its filters, with a `DeprecationWarning`, until 4.0. `ExceptionTypeFilter` and `ExceptionMessageFilter` route errors by type and text. The 2.x README form `on_error(event, error)` never worked.
+
+```python
+@router.error(ExceptionTypeFilter(VKTeamsNetworkError))
+async def on_network(event: ErrorEvent): ...
+
+@router.error()
+async def on_error(event: ErrorEvent):
+    if isinstance(event.event, Message):
+        await event.event.answer("Something went wrong")
+```
+
+Errors of the FSM storage and of parsing an event now reach the error handlers too. An error an error handler dealt with is no longer logged as an ERROR with a traceback.
+
+**4. You write filters** —
+- a filter function gets only the data it names: `lambda m: m.text == "hi"` used to fail with `TypeError` on every event;
+- `None` and other false results mean no match; in 2.x `None` matched;
+- a filter that is neither callable nor a magic filter is a `TypeError` at registration; `"start"` used to match every message;
+- a state is a filter of that state, a group class of any state in it: `@router.message(Form.name)` used to match every message in any state;
+- `&`, `|` and `~` keep the values a filter passes on (`command`, `regexp_match`), and mix with `F` on the right: `Command("ban") & F.text`; `and_f`, `or_f` and `invert_f` combine anything;
+- `F.text.as_("text")` passes the value to the handler, and an error inside a magic filter — a wrong comparison — reaches the error handlers instead of never matching.
+
+**5. A handler of yours may run for minutes or hang** — the next updates of its conversation now wait for it, however long it runs; in 2.x they went ahead after 60 seconds. While they wait, a WARNING every 60 seconds names the conversation, the update being handled and how many wait for it. Give an outside call that may hang a deadline: `async with asyncio.timeout(120):`. Setting `Dispatcher.CHAT_ORDER_TIMEOUT` has no effect and warns.
+
+**6. You pass `handle_as_tasks` to `start_polling`** — remove it. `True` changes nothing and warns; `False` raises `ValueError` before polling starts.
+
+**7. You pass `fsm_strategy`** — it now works: until 3.0 it was ignored, and every bot used `"user_in_chat"`. A value other than `"user_in_chat"`, `"chat"` and `"global_user"` raises `ValueError` — `"user"` too, which the docstring used to name.
+
+**8. You keep FSM states in Redis, or across restarts** —
+- the bot part of a key is the bot's user id, not 16 characters of its token. `start_polling` — and `BotServer` / `RedisListener` with a router — moves the keys of 2.x once, by itself, and logs how many;
+- states of a nested group are named with the path, `"Order.Delivery:address"`, so that two flows with a `Confirm` subgroup no longer share states; a conversation stored in such a state under its 2.x name `"Delivery:address"` starts over;
+- `State("name")` keeps its name; 2.x replaced it with the attribute name. A state outside any group is stored as `"@:name"` (2.x: `":name"`);
+- with `session_timeout`, the time of the last update is kept in the storage (destiny `"session"`), so a session expires across restarts too; `expired_state` in the data of the next update names the state that expired;
+- `MemoryStorage.close()` no longer clears the data, and the dispatcher closes the storage at shutdown.
+
+**9. You call `query.answer()`** — it returns `True` or `False` and no longer raises: a server that answers every `answerCallbackQuery` with «Server error» left a handler that answered first without its work done. The failure is logged, a WARNING the first time. `CallbackAnswerMiddleware` answers every press for you.
+
+**10. You build keyboards** — `InlineKeyboardBuilder` lays buttons out as aiogram does: `button()` fills a row up to 8 buttons (2.x put each on its own row), `adjust()` without sizes makes rows of 8 (2.x: of 1), `adjust(1, 2)` repeats the last size (`repeat=True` cycles, as 2.x always did), and rows keep the order of the calls. A row holds 1 to 8 buttons: `adjust(9)` is a `ValueError`, and `row()` splits longer rows. A keyboard the server cannot take — a dict, a list of something else — is a `TypeError`; 2.x dropped it and sent the message without buttons. The same for an unknown `format_`; a `FormatBuilder` is now taken as it is.
+
+**11. Your token comes from a file or a variable** — an empty token, or one with a space or a newline, is an `InvalidToken` in `Bot()`. `start_polling` asks the server who the bot is first: a token it rejects three times in a row is an `InvalidToken`, not a bot that polls forever and never answers. Request middlewares no longer see the token in `params`; it is added when the request is sent.
+
+**12. You run `BotServer` or `RedisListener`** —
+- `BotServer` listens on `127.0.0.1` by default; on another address it refuses to start without `api_key` (`allow_unauthenticated=True` where the network itself keeps strangers out);
+- `/health` answers 503 once polling has been failing for 60 seconds;
+- `RedisListener` names its consumer `<hostname>-<pid>` and takes over messages a dead consumer of the group left unacknowledged. A message being handled is kept claimed (`XCLAIM … JUSTID`), so neither this listener nor another one runs it again while it is handled;
+- with a router included, both check the token at start like `start_polling`, and close the FSM storage at shutdown;
+- `max_retries` counts every attempt, the first one included (2.x made one more);
+- a message that does not fit the handler's model goes to the dead letter stream at once.
+
+**13. You pass callback data with `None`, an enum, a `bool` or a `UUID`** — they pack as an empty value, the enum's value, `1`/`0` and the hex. Buttons sent by 2.x still parse; `None` and plain enums used to make buttons that reached no handler. A value with the separator in it is a `ValueError` at pack time.
+
+**14. Smaller changes** — `CancelHandler` raised in a handler drops the update, as in aiogram; in 2.x the sub-routers still got it. `dp.stop()` waits until polling has stopped; `start_polling()` without a bot is a `ValueError`, a second run at the same time a `RuntimeError`; `Dispatcher(storge=...)` (a misspelled parameter) and `Dispatcher(bot)` are a `TypeError`; `Command`, `RegexpFilter` and `URLFilter` read the caption of a file too; `split_text` counts length as the server does (an emoji is two).
+
+**15. You write filters or startup/shutdown hooks as a plain `def`** — they now run in a worker thread, as in aiogram and as a plain `def` handler does: blocking code in them no longer stops the bot. In 2.x they ran on the event loop. Code that needs the loop — `asyncio.get_running_loop()`, `asyncio.create_task()` — belongs in an `async def`. Magic filters (`F...`) stay on the loop; one that calls blocking code goes to a thread with `blocking(F.func(load))`.
+
+**16. You use `StateFilter("*")`** — it matches every conversation, in no state too, as in aiogram (`any_state` is the same filter); in 2.x it matched only a conversation in some state. For that: `~StateFilter(None)`.
+
+### Added
+
+- **Application data** — `Dispatcher(db=pool)`, `dp["db"] = pool`, `start_polling(bot, db=pool)`: passed by name to handlers, filters, middlewares and startup/shutdown hooks. Hooks also get `bot`, `bots`, `dispatcher` and `router`.
+- **Data of every update**: `event_update`, `event_chat`, `event_from_user`, `event_router`, `handler`, `raw_state`, `fsm_storage`, `dispatcher`, `bots`; typed as `MiddlewareData`.
+- **`dp.update.outer_middleware`**, **`router.<event>.filter(...)`** for every handler of a router and its sub-routers, **handler flags** (`flags={...}`, `@flags.<name>(...)`, `get_flag(data, name)`).
+- **`ErrorEvent`**, **`ExceptionTypeFilter`**, **`ExceptionMessageFilter`**, **`MagicData`**, **`and_f`**, **`or_f`**, **`invert_f`**, `Command(magic=...)`, `CommandObject.regexp_match`.
+- **States as in aiogram**: states and groups as filters, nested groups with full names, `StateFilter(*states)` with groups, `default_state`, `StatesGroup.get_root()`, `in` for nested states and groups.
+- **`FSMContext.get_value()`**, `update_data({...})`, `storage` and `key`; **`dp.fsm_context(bot, chat_id, user_id)`** — the state handlers see, for admin commands and schedules.
+- **`RedisStorage.from_url()`**, `json_dumps` / `json_loads`, values such as `datetime`, `Decimal` and `UUID` stored as JSON; `MemoryStorage` warns once about data Redis would refuse.
+- **`CallbackAnswerMiddleware`** and `CallbackAnswer` — every press answered, text and timing per handler.
+- **`dp.run_polling(bot)`**, **`Bot.id`** (from the token), **`await bot.me()`** (asked once), `Dispatcher.polling_failing_for`.
+- `ChatActionSender(initial_sleep=...)`, `message.typing(initial_sleep=...)`, `typing_action(initial_sleep=...)`: a handler that answers sooner shows no indicator.
+- `InlineKeyboardBuilder.add()`, `attach()`, `from_markup()`, `export()`, `buttons`; a `CallbackDataFactory` object as `callback_data`.
+- `BotServer(dispatcher=..., max_body=..., read_timeout=..., max_connections=...)`.
+- One INFO line per update on the logger `vkworkspace.event`: its id, type, whether it was handled, how long it took.
+- **Scenes**, ported from aiogram (`vkworkspace.fsm.scene`): `Scene` with `on.<event>(...)` handlers, `on.<event>.enter()` / `.leave()` / `.exit()` / `.back()` actions and `After.goto()` / `.back()` / `.exit()`; `SceneRegistry(dp).add(...)`; `scenes: ScenesManager` and `self.wizard` (`goto`, `back`, `exit`, `retake`, the data of the state). The history for `back()` is kept in the storage under the destiny `"scenes_history"` and cleared with an expired session.
+- **Class-based handlers**, as in aiogram (`vkworkspace.handlers`): `MessageHandler`, `MessageHandlerCommandMixin`, `CallbackQueryHandler`, `ErrorHandler`, `BaseHandler` — `self.event`, `self.data`, `self.bot`, `self.update`.
+- **`ChatActionMiddleware`**: «typing…» while every message handler runs; the flag `chat_action` sets the action (`"looking"`, `{"interval": 2, "initial_sleep": 1}`), `False` turns it off for a handler.
+- **Translations**, ported from aiogram (`vkworkspace.utils.i18n`, `pip install "vkworkspace[i18n]"` for Babel): `I18n`, `gettext` / `lazy_gettext`, `I18nMiddleware`, `ConstI18nMiddleware`, `FSMI18nMiddleware`. VK Teams does not send the language of a user, so there is no `SimpleI18nMiddleware`: the locale a user chose is kept under the destiny `"locale"`, where `state.clear()` and an expired session do not reset it.
+- **Layout helpers** of aiogram in `vkworkspace.utils.text`: `as_line`, `as_list`, `as_marked_list`, `as_numbered_list`, `as_section`, `as_marked_section`, `as_numbered_section`, `as_key_value`.
+- **`blocking()`** — a magic filter that calls blocking code, or any sync filter or handler, runs in a worker thread; **`skip()`** raises `SkipHandler`; **`any_state`**; `SceneException`, `MemoryStorageRecord`.
+
+### Changed
+
+- **The updates of one conversation are never handled out of order.** A conversation is the key of the FSM state, built by `fsm_strategy`: `"user_in_chat"` (default), `"chat"` or `"global_user"`. An update without an author — members joined or left, chat info changed — belongs to its chat. `Dispatcher.SLOW_HANDLER_WARNING` (60; `None` = never) — how often a waiting update reports the handler it waits for.
+- **A plain `def` handler runs in a worker thread** (`asyncio.to_thread`): blocking code in it — `requests`, files, computation — does not stop the bot. A coroutine it returns is awaited.
+- The Dispatcher installs `ErrorsMiddleware`, `UserContextMiddleware` and `FSMContextMiddleware` (`dp.fsm`) as the outer middlewares of `dp.update`, as aiogram does; they are exported from `vkworkspace.dispatcher.middlewares`.
+- With `"user_in_chat"`, a `changed_chat_info` handler gets the FSM state of the user who changed the chat info, not a state of the whole chat.
+- `include_router()` returns the router, and refuses a loop or a `Dispatcher`; `include_routers()` needs at least one router.
+- `SkipHandler` raised in an outer middleware skips the update, raised in a handler or an inner middleware it moves on to the next handler, as in aiogram; `CancelHandler` drops the update; neither is logged as an error.
+- `ChatActionSender.typing(chat_id, bot)` and `.looking(chat_id, bot)` take the arguments in the order of aiogram, and `initial_sleep`; the 2.x order `(bot, chat_id)` works with a `DeprecationWarning` until 4.0. `ChatActionSender.running`.
+- `@router.<event>()` and `register()` keep the type of the function they decorate; `@observer.middleware()` works as a decorator too.
+- A partial download no longer replaces or truncates the file at the destination.
+
+### Fixed
+
+- `RedisListener.stop()` and SIGTERM took up to a minute: a long-poll in flight and the pause before retries were waited out.
+- `RedisListener` ran a message again while it was still being handled, once handling took longer than `retry_after` (30 s).
+- `MemoryStorage` kept a record of every conversation it was ever asked about.
+- `RedisStorage()` and `RedisStorage(url=...)` from the documentation failed; `destiny` was not part of Redis keys, so two destinies of one conversation shared them.
+
+### Removed
+
+- `start_polling(handle_as_tasks=...)`: every update is handled in its own task. The parameter is kept until 4.0 to say so.
+- The 60-second limit after which a running handler stopped holding back its chat (`Dispatcher.CHAT_ORDER_TIMEOUT`, kept until 4.0 to say so).
+- The 2.0 upgrading notes no longer offer `handle_as_tasks=False`.
+
 ## [2.4.1] - 2026-12-08
 
 Two fixes. Nothing else changes.
@@ -102,7 +224,7 @@ Why now: bots behind a corporate HTTP proxy went deaf during a two-day network i
 
 ### Upgrading from 1.x
 
-Most bots need no changes. Check these seven things:
+Most bots need no changes. Check these six things:
 
 **1. You catch `httpx` exceptions around bot calls** — catch the library's types instead. The `httpx2` exception is on `.original`.
 
@@ -136,25 +258,17 @@ bot._session = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
 
 `bot.get_session()` returns an `httpx2.AsyncClient`. `vkworkspace` no longer installs `httpx`; if your own code imports it, keep it in your dependencies — the two packages live side by side. Loggers are named `httpx2` and `httpcore2.*`.
 
-**3. Your handlers rely on running strictly one after another across all chats** — updates are now handled in tasks: different chats concurrently, one chat still in arrival order. To get the old behaviour back:
+**3. A call of yours legitimately takes longer than 30 seconds** — API calls now use `timeout` as documented (30s by default) instead of `timeout + poll_time` (90s), and a call without a file, with all its retries, is abandoned `timeout + 25` seconds after it started. Pass `Bot(timeout=90)` to keep the old limit.
 
-```python
-await dp.start_polling(bot, handle_as_tasks=False)
-```
+**4. You relied on the `certifi` bundle** — it is no longer loaded or installed; the bot trusts what the machine trusts. In an image with no CA certificates at all, install the distribution's `ca-certificates` package, or pass a bundle: `Bot(verify_ssl=certifi.where())`. If you call `make_ssl_context` yourself, drop its `use_truststore` and `certifi_bundle` arguments — they are gone, and passing them is a `TypeError`.
 
-On stop, handlers that are still running get 10 seconds to finish before they are cancelled (`tasks_shutdown_timeout`).
-
-**4. A call of yours legitimately takes longer than 30 seconds** — API calls now use `timeout` as documented (30s by default) instead of `timeout + poll_time` (90s), and a call without a file, with all its retries, is abandoned `timeout + 25` seconds after it started. Pass `Bot(timeout=90)` to keep the old limit.
-
-**5. You relied on the `certifi` bundle** — it is no longer loaded or installed; the bot trusts what the machine trusts. In an image with no CA certificates at all, install the distribution's `ca-certificates` package, or pass a bundle: `Bot(verify_ssl=certifi.where())`. If you call `make_ssl_context` yourself, drop its `use_truststore` and `certifi_bundle` arguments — they are gone, and passing them is a `TypeError`.
-
-**6. You handle failed calls yourself** — three defaults are different:
+**5. You handle failed calls yourself** — three defaults are different:
 
 - a network error is repeated like a 5xx (pauses of up to 1, 2 and 4 seconds) before the exception reaches your code; `Bot(retry_on_5xx=None)` turns every repeat off;
 - «Format error» no longer reaches your code — the message is resent repaired; `Bot(format_fallback=False)` brings the exception back;
 - after HTTP 504, `sendText`, `sendTextWithDeeplink`, `sendFile`, `sendVoice`, `createChat` and `threads/add` are not repeated any more: the gateway stopped waiting, but the server may still have carried the request out.
 
-**7. You call `bot.get_events()` yourself** — on HTTP 404 and 5xx it raises `VKTeamsHTTPError` instead of returning an empty list. `dp.start_polling` needs no changes.
+**6. You call `bot.get_events()` yourself** — on HTTP 404 and 5xx it raises `VKTeamsHTTPError` instead of returning an empty list. `dp.start_polling` needs no changes.
 
 ### Fixed
 
@@ -567,6 +681,8 @@ On stop, handlers that are still running get 10 seconds to finish before they ar
 - Inline keyboard builder utility
 - 10 example bots (echo, keyboard, FSM, middleware, proxy, diagnostic, API tester, etc.)
 
+[3.0.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.1...v3.0.0
+[2.4.1]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.1.0...v2.2.0

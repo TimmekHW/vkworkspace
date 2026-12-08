@@ -15,7 +15,7 @@ import pytest
 
 from vkworkspace.client.bot import Bot
 from vkworkspace.enums import ParseMode
-from vkworkspace.exceptions import VKTeamsAPIError, VKTeamsHTTPError
+from vkworkspace.exceptions import InvalidToken, VKTeamsAPIError, VKTeamsHTTPError
 from vkworkspace.types.chat import ChatInfo
 from vkworkspace.types.event import Update
 from vkworkspace.types.file import File
@@ -866,10 +866,18 @@ class TestParams:
         assert p["chatId"] == "chat@test"
         assert p["text"] == "hello"
 
-    def test_token_always_present(self):
+    def test_token_is_not_in_params(self):
+        """Request middlewares see the params: the token is added only on the wire."""
         bot = Bot(token="my-token")
-        p = bot._params()
-        assert p["token"] == "my-token"
+        assert "token" not in bot._params(chatId="c")
+
+    @pytest.mark.parametrize("token", ["", "001.0123456789.0123456789:1000000001\n", "a b"])
+    def test_an_empty_token_or_one_with_whitespace_is_refused(self, token: str):
+        with pytest.raises(InvalidToken, match="empty or contains whitespace"):
+            Bot(token=token)
+
+    def test_the_bot_id_comes_from_the_token(self):
+        assert Bot(token="001.0123456789.0123456789:1000000001").id == "1000000001"
 
 
 # ── _msg_ids helper ────────────────────────────────────────────────────

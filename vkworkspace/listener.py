@@ -79,21 +79,30 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
+import os
 import signal
+import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from vkworkspace.client.bot import Bot
+from vkworkspace.dispatcher.event.handler import HookObject
 
 logger = logging.getLogger(__name__)
 
 ListenerHandler = Callable[..., Awaitable[Any]]
 
 _DEFAULT_GROUP = "vkworkspace-workers"
-_DEFAULT_CONSUMER = "worker-1"
+
+
+def _default_consumer() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}"
+
+
+class _Invalid(Exception):
+    """The message does not fit the handler's model: a retry cannot help."""
 
 
 class RedisListener:
@@ -120,11 +129,13 @@ class RedisListener:
         bot: Existing :class:`Bot` instance. If provided, ``token``
             and ``api_url`` are ignored.
         group: Consumer group name (default ``"vkworkspace-workers"``).
-        consumer: Consumer name within the group (default ``"worker-1"``).
-            Use different names when running multiple bot instances.
-        max_retries: Max delivery attempts before sending to dead letter
-            stream (default ``3``).
-        retry_after: Seconds before retrying a pending (unacked) message
+        consumer: Consumer name within the group (default
+            ``"<hostname>-<pid>"``, distinct for every process).
+        max_retries: Attempts at a message, the first one included, before
+            it goes to the dead letter stream ``<stream>:dead`` (default ``3``).
+            A message that does not fit the handler's model goes there at once.
+        retry_after: Seconds a message may stay unacknowledged — by this
+            listener or a dead one of the group — before it is tried again
             (default ``30``).
         block_ms: XREADGROUP block timeout in milliseconds (default ``5000``).
         **bot_kwargs: Extra arguments for :class:`Bot`
@@ -138,7 +149,7 @@ class RedisListener:
         api_url: str | None = None,
         bot: Bot | None = None,
         group: str = _DEFAULT_GROUP,
-        consumer: str = _DEFAULT_CONSUMER,
+        consumer: str | None = None,
         max_retries: int = 3,
         retry_after: float = 30.0,
         block_ms: int = 5000,
@@ -155,11 +166,12 @@ class RedisListener:
         self._redis_url = redis_url
         self._redis: Any | None = None
         self.group = group
-        self.consumer = consumer
+        self.consumer = consumer or _default_consumer()
         self.max_retries = max_retries
         self.retry_after = retry_after
         self.block_ms = block_ms
         self._running = False
+        self._stopping = asyncio.Event()
         self._handlers: dict[str, tuple[ListenerHandler, type | None]] = {}
         self._on_startup: list[Callable[..., Any]] = []
         self._on_shutdown: list[Callable[..., Any]] = []
@@ -253,23 +265,25 @@ class RedisListener:
 
         return decorator
 
+    def _hook_data(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"bot": self.bot, "bots": (self.bot,), "listener": self}
+        if self._dispatcher is not None:
+            data = {**self._dispatcher.workflow_data, **data, "dispatcher": self._dispatcher}
+        return data
+
     async def _emit_startup(self) -> None:
+        data = self._hook_data()
         for cb in self._on_startup:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+            await HookObject(cb).call(**data)
         if self._dispatcher:
-            await self._dispatcher.emit_startup()
+            await self._dispatcher.emit_startup(**data)
 
     async def _emit_shutdown(self) -> None:
+        data = self._hook_data()
         for cb in self._on_shutdown:
-            if inspect.iscoroutinefunction(cb):
-                await cb()
-            else:
-                cb()
+            await HookObject(cb).call(**data)
         if self._dispatcher:
-            await self._dispatcher.emit_shutdown()
+            await self._dispatcher.emit_shutdown(**data)
 
     # ── VK Teams event handling ────────────────────────────────────────
 
@@ -322,15 +336,7 @@ class RedisListener:
             msg = "No router included. Call include_router() first."
             raise RuntimeError(msg)
 
-        from vkworkspace.fsm.context import FSMContext
-        from vkworkspace.fsm.storage.base import StorageKey
-
-        key = StorageKey(
-            bot_id=self.bot.token[:16],
-            chat_id=chat_id,
-            user_id=user_id or chat_id,
-        )
-        return FSMContext(storage=self._dispatcher.storage, key=key)
+        return self._dispatcher.fsm_context(self.bot, chat_id, user_id)
 
     # ── properties ─────────────────────────────────────────────────────
 
@@ -395,13 +401,70 @@ class RedisListener:
             else:
                 data[k] = v
 
+        keepalive = asyncio.create_task(self._keep_claimed(redis, stream, msg_id))
         try:
-            validated: Any = model(**data) if model is not None else data
+            try:
+                validated: Any = model(**data) if model is not None else data
+            except (TypeError, ValueError) as exc:
+                raise _Invalid(str(exc)) from exc
             await func(self.bot, validated)
             await redis.xack(stream, self.group, msg_id)
             logger.debug("ACK %s:%s", stream, msg_id)
+        except _Invalid as exc:
+            logger.warning("%s:%s does not fit the model: %s", stream, msg_id, exc)
+            await self._dead_letter(redis, stream, msg_id, 1, reason=str(exc))
         except Exception:
             logger.exception("Handler failed for %s:%s — will retry", stream, msg_id)
+        finally:
+            keepalive.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await keepalive
+
+    async def _keep_claimed(self, redis: Any, stream: str, msg_id: str) -> None:
+        """While a message is handled, claim it again now and then (``XCLAIM … JUSTID``).
+
+        That resets its idle time without counting a delivery, so a pending loop —
+        of this listener or another one — takes over only a message whose
+        consumer is gone, never one that is being handled slowly.
+        """
+        pause = max(self.retry_after / 3, 0.01)
+        while True:
+            await asyncio.sleep(pause)
+            try:
+                await redis.xclaim(
+                    stream,
+                    self.group,
+                    self.consumer,
+                    min_idle_time=0,
+                    message_ids=[msg_id],
+                    justid=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - the next pause tries again
+                logger.debug("Could not keep %s:%s claimed: %s", stream, msg_id, exc)
+
+    async def _dead_letter(
+        self, redis: Any, stream: str, msg_id: str, delivery_count: int, reason: str = ""
+    ) -> None:
+        """Copy the message to ``<stream>:dead`` and acknowledge it."""
+        dead_letter = f"{stream}:dead"
+        msgs = await redis.xrange(stream, min=msg_id, max=msg_id)
+        if msgs:
+            _, fields = msgs[0]
+            fields = dict(fields)
+            fields["_original_stream"] = stream
+            fields["_original_id"] = msg_id
+            fields["_delivery_count"] = str(delivery_count)
+            if reason:
+                fields["_reason"] = reason[:500]
+            await redis.xadd(dead_letter, fields)
+            logger.warning(
+                "Dead letter: %s:%s → %s (after %d attempt(s))",
+                stream,
+                msg_id,
+                dead_letter,
+                delivery_count,
+            )
+        await redis.xack(stream, self.group, msg_id)
 
     # ── main read loop ────────────────────────────────────────────────
 
@@ -432,6 +495,7 @@ class RedisListener:
                     block=self.block_ms,
                 )
                 if not results:
+                    await asyncio.sleep(0)  # a client that does not block must not starve the loop
                     continue
 
                 for _stream_name, messages in results:
@@ -459,25 +523,23 @@ class RedisListener:
         func: ListenerHandler,
         model: type | None,
     ) -> None:
-        """Check for unacked messages and retry or move to dead letter."""
+        """Retry unacked messages of every consumer of the group, or move them to dead letter."""
         redis = await self._get_redis()
-        dead_letter = f"{stream}:dead"
 
         while self._running:
             try:
-                await asyncio.sleep(self.retry_after)
-
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), self.retry_after)
                 if not self._running:
                     break
 
-                # Get pending messages for this consumer
+                # Pending messages of the whole group: a dead consumer's ones too
                 pending = await redis.xpending_range(
                     stream,
                     self.group,
                     min="-",
                     max="+",
                     count=100,
-                    consumername=self.consumer,
                 )
 
                 if not pending:
@@ -492,23 +554,8 @@ class RedisListener:
                     if idle_ms < self.retry_after * 1000:
                         continue
 
-                    if delivery_count > self.max_retries:
-                        # Dead letter: move message data, then ack
-                        msgs = await redis.xrange(stream, min=msg_id, max=msg_id)
-                        if msgs:
-                            _, fields = msgs[0]
-                            fields["_original_stream"] = stream
-                            fields["_original_id"] = msg_id
-                            fields["_delivery_count"] = str(delivery_count)
-                            await redis.xadd(dead_letter, fields)
-                            logger.warning(
-                                "Dead letter: %s:%s → %s (after %d attempts)",
-                                stream,
-                                msg_id,
-                                dead_letter,
-                                delivery_count,
-                            )
-                        await redis.xack(stream, self.group, msg_id)
+                    if delivery_count >= self.max_retries:
+                        await self._dead_letter(redis, stream, msg_id, delivery_count)
                         continue
 
                     # Retry: claim and re-process
@@ -526,7 +573,7 @@ class RedisListener:
                                 "Retrying %s:%s (attempt %d/%d)",
                                 stream,
                                 claimed_id,
-                                delivery_count,
+                                delivery_count + 1,
                                 self.max_retries,
                             )
                             await self._process_message(
@@ -542,7 +589,8 @@ class RedisListener:
                 break
             except Exception:
                 logger.exception("Pending check error on '%s'", stream)
-                await asyncio.sleep(self.retry_after)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stopping.wait(), self.retry_after)
 
     # ── start / stop / run ────────────────────────────────────────────
 
@@ -567,32 +615,34 @@ class RedisListener:
             msg = "No handlers registered. Use @listener.handler() to add at least one."
             raise RuntimeError(msg)
 
+        if self._dispatcher is not None:
+            await self._dispatcher._prepare_bot(self.bot)  # token check, 2.x FSM keys
         self._running = True
+        self._stopping = asyncio.Event()
 
         tasks: list[asyncio.Task[None]] = []
+        polling: asyncio.Task[None] | None = None
         try:
             await self._emit_startup()
-
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                with contextlib.suppress(NotImplementedError):
-                    loop.add_signal_handler(sig, self._stop_signal)
-
-            for stream, (func, model) in self._handlers.items():
-                tasks.append(asyncio.create_task(self._read_loop(stream, func, model)))
-                tasks.append(asyncio.create_task(self._pending_loop(stream, func, model)))
-
-            if self._dispatcher:
-                self._dispatcher._running = True
-                tasks.append(asyncio.create_task(self._dispatcher._polling(self.bot)))
-                logger.info("Polling enabled — bot handlers will receive VK Teams events")
-
+            self._handle_signals()
+            tasks, polling = self._start_loops()
             logger.info(
                 "RedisListener started: %s",
                 ", ".join(self._handlers.keys()),
             )
 
-            await asyncio.gather(*tasks)
+            stopping = asyncio.create_task(self._stopping.wait())
+            await asyncio.wait({*tasks, stopping}, return_when=asyncio.FIRST_COMPLETED)
+            stopping.cancel()
+            self._running = False  # a stop, or a loop that failed: everything stops
+            self._stopping.set()
+            if polling is not None:
+                polling.cancel()  # a long-poll in flight; running handlers are awaited
+            # Stream loops end after the message in hand and their read (block_ms).
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result
         except asyncio.CancelledError:
             logger.info("Listener cancelled")
         finally:
@@ -600,16 +650,43 @@ class RedisListener:
             for t in tasks:
                 if not t.done():
                     t.cancel()
-            await self._emit_shutdown()
-            await self.bot.close()
+            try:
+                await self._emit_shutdown()
+            finally:
+                await self.bot.close()
+                if self._dispatcher is not None:
+                    await self._dispatcher.storage.close()
+
+    def _handle_signals(self) -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, self._stop_signal)
+
+    def _start_loops(self) -> tuple[list[asyncio.Task[None]], asyncio.Task[None] | None]:
+        """A read loop and a pending loop per stream, and polling when a router is included."""
+        tasks: list[asyncio.Task[None]] = []
+        for stream, (func, model) in self._handlers.items():
+            tasks.append(asyncio.create_task(self._read_loop(stream, func, model)))
+            tasks.append(asyncio.create_task(self._pending_loop(stream, func, model)))
+        polling: asyncio.Task[None] | None = None
+        if self._dispatcher:
+            self._dispatcher._running = True
+            # Application data is read live by the dispatcher for every update.
+            data = {"bots": (self.bot,), "listener": self, "dispatcher": self._dispatcher}
+            polling = asyncio.create_task(self._dispatcher._polling(self.bot, data=data))
+            tasks.append(polling)
+            logger.info("Polling enabled — bot handlers will receive VK Teams events")
+        return tasks, polling
 
     def stop(self) -> None:
         """Stop the listener gracefully.
 
-        Sets the running flag to ``False``. All loops will exit
-        after their current iteration (max ``block_ms`` delay).
+        A message being handled is finished; the stream loops end within
+        ``block_ms``, polling at once (its running handlers are awaited).
         """
         self._running = False
+        self._stopping.set()
         if self._dispatcher:
             self._dispatcher._running = False
 

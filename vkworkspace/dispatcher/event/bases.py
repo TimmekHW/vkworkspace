@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, NoReturn
 
 
 class _Unhandled:
@@ -20,3 +20,8 @@ class SkipHandler(Exception):
 
 class CancelHandler(Exception):
     """Raise inside a handler to stop handler chain entirely."""
+
+
+def skip(message: str | None = None) -> NoReturn:
+    """Raise :class:`SkipHandler`: the next handler that matches gets the event."""
+    raise SkipHandler(message or "Event skipped")

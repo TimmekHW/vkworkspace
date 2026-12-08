@@ -127,3 +127,28 @@ def test_as_kwargs_modes(mode: str, expected: dict[str, str]):
 def test_str_renders_html():
     assert str(Code("x")) == "<code>x</code>"
     assert f"{Bold('x')}" == "<b>x</b>"
+
+
+# ── layout helpers, as in aiogram.utils.formatting ──────────────────────
+
+
+def test_layout_helpers_render_as_in_aiogram():
+    from vkworkspace.utils.text import (
+        as_key_value,
+        as_line,
+        as_list,
+        as_marked_section,
+        as_numbered_section,
+        as_section,
+    )
+
+    summary = as_section(
+        Bold("Summary:"), as_list(as_key_value("Correct", 4), as_key_value("Wrong", 1))
+    )
+    assert summary.as_html() == "<b>Summary:</b>\n<b>Correct:</b> 4\n<b>Wrong:</b> 1"
+    assert summary.as_markdown() == "*Summary:*\n*Correct:* 4\n*Wrong:* 1"
+    marked = as_marked_section("Items", "a*b", 3).as_markdown()
+    assert marked.split("\n") == ["Items", r"\- a\*b", r"\- 3"]
+    assert as_numbered_section("Top", "x", "y", start=0).as_html() == "Top\n0. x\n1. y"
+    assert as_line("a", "b", sep=", ").as_html() == "a, b\n"
+    assert as_list().as_html() == ""
