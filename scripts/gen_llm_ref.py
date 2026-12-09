@@ -1774,8 +1774,11 @@ async def on_msg(message: Message): ...
 
 ### File with caption — text field absent
 
-Single file with caption: `text=None`, use `message.caption` or `message.content`.
-Multi-file with caption: caption bleeds into `text` mixed with file URLs.
+Single file with caption: `text=None`; the caption is in `parts[0].payload.caption`.
+Multi-file with caption: `text` = the file URLs, one per line, then the caption.
+`message.caption` / `message.content` give the caption in both cases (without URLs).
+A mention in a caption has no `mention` part — only the caption's `format.mention`;
+`message.mentions` / `mentioned_user_ids` / `MentionFilter` include it (id, no name).
 
 ### Forward — no top-level text
 

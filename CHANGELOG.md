@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.4.3] - 2026-12-09
+
+Two fixes. Nothing else changes.
+
+### Fixed
+
+- **A mention in the caption of a file was not a mention.** VK Teams sends no mention part for it — only the caption's own `format` — so `message.mentions`, `mentioned_user_ids`, `F.mentions` and `MentionFilter` did not see it, and a bot called in a caption stayed silent. They now read the mentions of the text and of file captions too, by their `format` spans (or by `@[id]` where there is no `format`); such a mention has an id and no name. `FilePayload.format` keeps the formatting of the caption. `text` is still `None` for a file with a caption.
+- **`message.caption` of several files was `None`.** VK Teams puts their URLs, one per line, and then the caption into `text`; `caption` now gives what follows the URLs, and `content` gives the caption rather than the URLs (`None` for files without a caption). `text` stays as the server sent it.
+
 ## [2.4.2] - 2026-12-08
 
 One fix. Nothing else changes.

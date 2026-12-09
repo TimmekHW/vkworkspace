@@ -371,6 +371,8 @@ async def on_mention(message: Message):
 
 `full_name` / `mention` / `mention_md` есть у любого объекта-пользователя
 (`message.from_user`, `message.mentions[i]`, участники чата, `bot.get_me()`).
+Упоминание в подписи к файлу тоже входит в `mentions` и `MentionFilter`: VK Teams присылает его
+не отдельной частью, а только в разметке подписи, поэтому у такого упоминания есть id, но нет имени.
 Результаты `get_user` кэшируются на время жизни бота — `cache=False`, чтобы обойти, `bot.clear_user_cache()`, чтобы сбросить.
 
 ### Скачивание файлов (как в aiogram)

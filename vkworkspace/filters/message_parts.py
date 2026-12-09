@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, cast
 
 from .base import BaseFilter
 
@@ -106,7 +106,7 @@ class VoiceFilter(BaseFilter):
 
 
 class MentionFilter(BaseFilter):
-    """Match messages that contain at least one ``@mention`` part.
+    """Match messages that @mention someone — in the text or in the caption of a file.
 
     If ``user_id`` is given, match only mentions of that user.
 
@@ -120,16 +120,22 @@ class MentionFilter(BaseFilter):
         self.user_id = user_id
 
     async def __call__(self, event: Any, **kwargs: Any) -> bool:
-        parts = getattr(event, "parts", [])
-        for p in parts:
-            if getattr(p, "type", "") != "mention":
-                continue
-            if self.user_id is None:
-                return True
-            payload = getattr(p, "payload", None)
-            if isinstance(payload, dict) and payload.get("userId") == self.user_id:
-                return True
-        return False
+        mentions: list[Any] | None = getattr(event, "mentions", None)
+        if mentions is None:  # not a Message: mention parts only
+            mentions = [
+                p.payload
+                for p in getattr(event, "parts", [])
+                if getattr(p, "type", "") == "mention"
+            ]
+        if self.user_id is None:
+            return bool(mentions)
+        return any(_user_id(m) == self.user_id for m in mentions)
+
+
+def _user_id(mention: Any) -> Any:
+    if isinstance(mention, dict):
+        return cast(dict[str, Any], mention).get("userId")
+    return getattr(mention, "user_id", None)
 
 
 class SenderFilter(BaseFilter):

@@ -371,6 +371,8 @@ async def on_mention(message: Message):
 
 `full_name` / `mention` / `mention_md` are available on every user-like object
 (`message.from_user`, `message.mentions[i]`, chat members, `bot.get_me()`).
+A mention in the caption of a file is in `mentions` and `MentionFilter` too: VK Teams sends it
+not as a part of its own but only in the caption's formatting, so such a mention has an id and no name.
 `get_user` results are cached per bot — `cache=False` to bypass, `bot.clear_user_cache()` to reset.
 
 ### Downloading files (aiogram-style)
