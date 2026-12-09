@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,6 +17,45 @@ if TYPE_CHECKING:
     from vkworkspace.utils.text import _Node
 
 _UNSET: Any = object()
+
+
+# How VK Teams writes a mention in text: ``@[user id]``.
+_MENTION_IN_TEXT = re.compile(r"@\[([^\[\]\s]+)\]")
+
+
+def _utf16_slice(text: str, offset: int, length: int) -> str:
+    """The part of *text* at *offset* / *length* in UTF-16 code units, as the server counts."""
+    encoded = text.encode("utf-16-le")
+    return encoded[offset * 2 : (offset + length) * 2].decode("utf-16-le", errors="ignore")
+
+
+def _mentioned_in(text: str | None, text_format: MessageFormat | None) -> list[str]:
+    """Ids of the people mentioned in *text*: inside its ``mention`` spans when it has
+    any, else wherever ``@[id]`` stands.
+    """
+    if not text:
+        return []
+    if text_format is not None and text_format.mention:
+        return [
+            user_id
+            for span in text_format.mention
+            for user_id in _MENTION_IN_TEXT.findall(_utf16_slice(text, span.offset, span.length))
+        ]
+    return _MENTION_IN_TEXT.findall(text)
+
+
+def _after_file_urls(text: str, file_ids: list[str]) -> tuple[bool, str | None]:
+    """Whether *text* starts with the URLs of these files, one per line, and the caption
+    that follows them (``None`` when nothing does).
+    """
+    lines = text.split("\n")
+    if len(lines) < len(file_ids):
+        return False, None
+    for line, file_id in zip(lines, file_ids, strict=False):
+        url = line.strip()
+        if not (url.startswith(("https://", "http://")) and url.endswith(f"/get/{file_id}")):
+            return False, None
+    return True, "\n".join(lines[len(file_ids) :]).strip() or None
 
 
 def _plain(text: Any) -> Any:
@@ -133,6 +173,7 @@ class FilePayload(VKTeamsObject):
     file_id: str = Field(default="", alias="fileId")
     type: str = ""  # "image", "audio", "video", etc.
     caption: str | None = None
+    format: MessageFormat | None = None  # formatting of the caption, mentions included
 
     async def download(
         self,
@@ -270,7 +311,7 @@ class Message(VKTeamsObject):
         - ``.is_thread_message`` — ``True`` if sent inside a thread or channel comment
         - ``.thread_root_chat_id`` — original chat ID (for thread/comment messages)
         - ``.thread_root_message_id`` — root message ID as int (for thread/comment messages)
-        - ``.mentions`` — list of @mentions
+        - ``.mentions`` — list of @mentions, in the text and in file captions
         - ``.reply_to`` — original message if this is a reply
         - ``.forwards`` — list of forwarded messages
         - ``.files`` — list of file attachments
@@ -360,8 +401,22 @@ class Message(VKTeamsObject):
 
     @property
     def mentions(self) -> list[MentionPayload]:
-        """All mention parts as typed objects (``.user_id``, ``.full_name``, ``.mention``)."""
-        return [m for p in self.parts if (m := p.as_mention) is not None]
+        """Everyone @mentioned, as typed objects (``.user_id``, ``.full_name``, ``.mention``).
+
+        Mention parts come first, with names. A mention in the caption of a file
+        has no part — VK Teams marks it only in the caption's own ``format`` — so
+        mentions of the text and of file captions are added by id, without names.
+        """
+        found = [m for p in self.parts if (m := p.as_mention) is not None]
+        known = {m.user_id for m in found}
+        sources = [(self.text, self.format)]
+        sources += [(f.caption, f.format) for p in self.parts if (f := p.as_file) is not None]
+        for text, text_format in sources:
+            for user_id in _mentioned_in(text, text_format):
+                if user_id not in known:
+                    known.add(user_id)
+                    found.append(MentionPayload.model_validate({"userId": user_id}))
+        return found
 
     @property
     def mentioned_user_ids(self) -> list[str]:
@@ -404,15 +459,13 @@ class Message(VKTeamsObject):
     def caption(self) -> str | None:
         """Caption of a file/image message, or ``None`` if absent.
 
-        VK Teams omits the top-level ``text`` field when a **single** file has a
-        caption — the caption lives only in ``parts[0].payload.caption``.
-        This property normalises that so you don't have to dig into parts.
+        VK Teams sends a caption in two ways, and this property reads both:
 
-        Note:
-            When **multiple** files are sent in one message, VK Teams puts all
-            file URLs followed by the caption into ``text`` (no clean separation).
-            In that case this property returns ``None``; use ``message.text``
-            directly and strip the URLs manually if needed.
+        - a **single** file: the caption is in ``parts[0].payload.caption``,
+          and the message has no ``text``;
+        - **several** files: ``text`` holds their URLs, one per line, and then
+          the caption — the caption is what follows the URLs. ``text`` is left
+          as the server sent it.
 
         Example::
 
@@ -420,16 +473,20 @@ class Message(VKTeamsObject):
             async def on_photo(message: Message):
                 print(message.caption)   # "фото с текстом"
         """
-        for part in self.parts:
-            if f := part.as_file:
-                return f.caption
+        files = [f for p in self.parts if (f := p.as_file) is not None]
+        if not files:
+            return None
+        if files[0].caption is not None:
+            return files[0].caption
+        if self.text:
+            return _after_file_urls(self.text, [f.file_id for f in files])[1]
         return None
 
     @property
     def content(self) -> str | None:
-        """Message text — falls back to ``caption`` if ``text`` is ``None``.
+        """What a person wrote: the text, or the caption of files without their URLs.
 
-        Handy for handlers that handle both plain text and file-with-caption.
+        Handy for handlers that handle both plain text and files with a caption.
 
         Example::
 
@@ -437,7 +494,11 @@ class Message(VKTeamsObject):
             async def on_any_text(message: Message):
                 print(message.content)  # text or caption, whichever is set
         """
-        return self.text or self.caption
+        files = [f for p in self.parts if (f := p.as_file) is not None]
+        if not files or self.text is None:
+            return self.text if self.text is not None else self.caption
+        matched, caption = _after_file_urls(self.text, [f.file_id for f in files])
+        return caption if matched else self.text
 
     @property
     def is_edited(self) -> bool:

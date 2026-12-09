@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.1.1] - 2026-12-09
+
+### Fixed
+
+- **A mention in the caption of a file was not a mention.** VK Teams sends no mention part for it — only the caption's own `format` — so `message.mentions`, `mentioned_user_ids`, `F.mentions` and `MentionFilter` did not see it, and a bot called in a caption stayed silent. They now read the mentions of the text and of file captions too, by their `format` spans (or by `@[id]` where there is no `format`); such a mention has an id and no name. `FilePayload.format` keeps the formatting of the caption. `text` is still `None` for a file with a caption.
+- **`message.caption` of several files was `None`.** VK Teams puts their URLs, one per line, and then the caption into `text`; `caption` now gives what follows the URLs, and `content` gives the caption rather than the URLs (`None` for files without a caption). `text` stays as the server sent it.
+
 ## [3.1.0] - 2026-12-08
 
 ### Added
@@ -137,6 +144,15 @@ Errors of the FSM storage and of parsing an event now reach the error handlers t
 - `start_polling(handle_as_tasks=...)`: every update is handled in its own task. The parameter is kept until 4.0 to say so.
 - The 60-second limit after which a running handler stopped holding back its chat (`Dispatcher.CHAT_ORDER_TIMEOUT`, kept until 4.0 to say so).
 - The 2.0 upgrading notes no longer offer `handle_as_tasks=False`.
+
+## [2.4.3] - 2026-12-09
+
+Two fixes. Nothing else changes.
+
+### Fixed
+
+- **A mention in the caption of a file was not a mention.** VK Teams sends no mention part for it — only the caption's own `format` — so `message.mentions`, `mentioned_user_ids`, `F.mentions` and `MentionFilter` did not see it, and a bot called in a caption stayed silent. They now read the mentions of the text and of file captions too, by their `format` spans (or by `@[id]` where there is no `format`); such a mention has an id and no name. `FilePayload.format` keeps the formatting of the caption. `text` is still `None` for a file with a caption.
+- **`message.caption` of several files was `None`.** VK Teams puts their URLs, one per line, and then the caption into `text`; `caption` now gives what follows the URLs, and `content` gives the caption rather than the URLs (`None` for files without a caption). `text` stays as the server sent it.
 
 ## [2.4.2] - 2026-12-08
 
@@ -700,8 +716,10 @@ bot._session = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
 - Inline keyboard builder utility
 - 10 example bots (echo, keyboard, FSM, middleware, proxy, diagnostic, API tester, etc.)
 
+[3.1.1]: https://github.com/TimmekHW/vkworkspace/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/TimmekHW/vkworkspace/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.1...v3.0.0
+[2.4.3]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/TimmekHW/vkworkspace/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/TimmekHW/vkworkspace/compare/v2.3.0...v2.4.0
